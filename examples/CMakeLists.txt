@@ -76,6 +76,14 @@ if(TENSORRT_AVAILABLE)
     )
     install(TARGETS jist_mixvpr_recall_example DESTINATION bin)
 
+    add_executable(casevpr_seq2frame_example casevpr_seq2frame_example.cpp)
+    target_link_libraries(casevpr_seq2frame_example
+        PRIVATE
+        ${PROJECT_NAME}
+        Boost::program_options
+    )
+    install(TARGETS casevpr_seq2frame_example DESTINATION bin)
+
     add_executable(mono_depth_example mono_depth_example.cpp)
     target_link_libraries(mono_depth_example
         PRIVATE

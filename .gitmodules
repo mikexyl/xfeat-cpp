@@ -10,3 +10,6 @@
 [submodule "thirdparty/Fast-FoundationStereo"]
 	path = thirdparty/Fast-FoundationStereo
 	url = https://github.com/NVlabs/Fast-FoundationStereo
+[submodule "thirdparty/CaseVPR"]
+	path = thirdparty/CaseVPR
+	url = https://github.com/phatli/CaseVPR.git

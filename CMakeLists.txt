@@ -72,6 +72,8 @@ if(TENSORRT_LIBRARY)
         src/lighterglue_trt.cpp
         src/place_recognition/jist_trt.cpp
         src/place_recognition/mixvpr_trt.cpp
+        src/place_recognition/salad_trt.cpp
+        src/place_recognition/casevpr_trt.cpp
     )
 else()
     message(STATUS "TensorRT not found - TensorRT depth modules will not be available")
@@ -98,6 +100,8 @@ add_library(${PROJECT_NAME} STATIC
     src/lighterglue_onnx.cpp
     src/xfeat_cv.cpp
     src/place_recognition/place_recognizer.cpp
+    src/place_recognition/antialias_resize.cpp
+    src/place_recognition/casevpr_backend.cpp
     src/place_recognition/jist_onnx.cpp
     src/place_recognition/patchnetvlad_onnx.cpp
     src/place_recognition/patchnetvlad_matcher.cpp

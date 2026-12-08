@@ -16,6 +16,19 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
+# Per-image curves stored under n_seq = 0 and drawn in every panel. MixVPR comes
+# from this script's own --n-seq 0 sweep. CaseVPR (its official Python
+# sequence-to-frame pipeline) is merged in by python/eval_casevpr_seq2frame.py
+# and has no geometric verification stage.
+REFERENCE_VARIANTS = (
+    ("MixVPR", "every-frame", "MixVPR (reference)", "#111827", "--"),
+    ("CaseVPR", "seq2frame", "CaseVPR (seq2frame)", "#d97706", "-."),
+)
+SWEPT_REFERENCE = ("MixVPR", "every-frame")
+EXTERNAL_REFERENCES = {("CaseVPR", "seq2frame")}
+# Grouped (n_seq > 0) variants that older cached CSVs may not contain.
+OPTIONAL_VARIANTS = {("JIST", "adaptseq-v2")}
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -47,6 +60,11 @@ def parse_args() -> argparse.Namespace:
         type=Path,
         default=Path("onnx_model/trt/mixvpr_resnet50_512d_fp16.engine"),
     )
+    parser.add_argument(
+        "--salad-engine",
+        type=Path,
+        default=Path("onnx_model/trt/dino_salad_512_32_544d_fp16.engine"),
+    )
     parser.add_argument("--verification", action="store_true")
     parser.add_argument(
         "--xfeat-engine",
@@ -73,11 +91,14 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--gt-sample-period", type=float, default=1.0)
     parser.add_argument("--temporal-match-tolerance", type=float, default=5.0)
     parser.add_argument("--pose-max-dt", type=float, default=0.02)
+    parser.add_argument("--skip-unposed-images", action="store_true")
     parser.add_argument("--threshold-count", type=int, default=40)
-    parser.add_argument("--jist-threshold-min", type=float, default=0.8)
+    parser.add_argument("--jist-threshold-min", type=float, default=0.4)
     parser.add_argument("--jist-threshold-max", type=float, default=0.99)
     parser.add_argument("--mixvpr-threshold-min", type=float, default=0.4)
     parser.add_argument("--mixvpr-threshold-max", type=float, default=0.9)
+    parser.add_argument("--salad-threshold-min", type=float, default=0.0)
+    parser.add_argument("--salad-threshold-max", type=float, default=0.95)
     parser.add_argument("--jobs", type=int, default=4)
     parser.add_argument(
         "--max-sequences",
@@ -93,9 +114,16 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--plot-only", action="store_true")
     parser.add_argument(
+        "--plot-scope",
+        choices=("all", "intra", "inter"),
+        default="all",
+        help="GT/detection scope to draw from a scope-aware cached CSV",
+    )
+    parser.add_argument(
         "--append",
         action="store_true",
-        help="Replace requested n_seq rows in an existing consolidated CSV and retain the others",
+        help="Replace the curves produced for the requested n_seq values in an existing "
+        "consolidated CSV and retain all other curves (including merged CaseVPR rows)",
     )
     parser.add_argument("--show", action="store_true")
     args = parser.parse_args()
@@ -109,6 +137,7 @@ def parse_args() -> argparse.Namespace:
     for minimum, maximum, label in (
         (args.jist_threshold_min, args.jist_threshold_max, "JIST"),
         (args.mixvpr_threshold_min, args.mixvpr_threshold_max, "MixVPR"),
+        (args.salad_threshold_min, args.salad_threshold_max, "SALAD"),
     ):
         if not -1 <= minimum < maximum <= 1:
             parser.error(f"Invalid {label} threshold range")
@@ -143,6 +172,8 @@ def run_sweep(args: argparse.Namespace, n_seq: int, output_dir: Path) -> list[di
         str(args.jist_engine),
         "--mixvpr-engine",
         str(args.mixvpr_engine),
+        "--salad-engine",
+        str(args.salad_engine),
         "--n-skip",
         str(args.n_skip),
         "--n-seq",
@@ -173,6 +204,10 @@ def run_sweep(args: argparse.Namespace, n_seq: int, output_dir: Path) -> list[di
         str(args.mixvpr_threshold_min),
         "--pr-mixvpr-threshold-max",
         str(args.mixvpr_threshold_max),
+        "--pr-salad-threshold-min",
+        str(args.salad_threshold_min),
+        "--pr-salad-threshold-max",
+        str(args.salad_threshold_max),
         "--gt-loops-csv",
         str(gt_path),
     ]
@@ -200,6 +235,8 @@ def run_sweep(args: argparse.Namespace, n_seq: int, output_dir: Path) -> list[di
                 str(args.ransac_max_iterations),
             ]
         )
+    if args.skip_unposed_images:
+        command.append("--skip-unposed-images")
     print(f"Starting PR sweep n_seq={n_seq}; log: {log_path}", flush=True)
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.run(
@@ -229,29 +266,62 @@ def validate(rows: list[dict[str, str]], args: argparse.Namespace) -> None:
         ("JIST", "last-frame"),
         ("JIST", "frame-argmax"),
         ("MixVPR", "last-frame"),
+        ("SALAD", "last-frame"),
     }
-    gt_counts = {int(row["ground_truth_loops"]) for row in rows}
-    if len(gt_counts) != 1:
-        raise RuntimeError(f"GT denominator changed: {sorted(gt_counts)}")
+    scopes = {row.get("evaluation_scope", "all") for row in rows}
+    expected_scopes = {"all", "intra", "inter"} if "evaluation_scope" in rows[0] else {"all"}
+    if scopes != expected_scopes:
+        raise RuntimeError(f"Unexpected evaluation scopes: {sorted(scopes)}")
+    for scope in scopes:
+        gt_counts = {
+            int(row["ground_truth_loops"])
+            for row in rows
+            if row.get("evaluation_scope", "all") == scope
+        }
+        if len(gt_counts) != 1:
+            raise RuntimeError(
+                f"GT denominator changed for scope={scope}: {sorted(gt_counts)}"
+            )
     for n_seq in args.n_seq:
         subset = [row for row in rows if int(row["n_seq"]) == n_seq]
-        variants = {(row["method"], row["evaluation_mode"]) for row in subset}
-        expected_for_group = (
-            {("MixVPR", "every-frame")} if n_seq == 0 else expected_variants
-        )
         expected_stage = "verified" if args.verification else "off"
-        if variants != expected_for_group or any(
-            row["verification_stage"] != expected_stage for row in subset
-        ):
-            raise RuntimeError(f"Unexpected PR variants for n_seq={n_seq}")
-        for variant in expected_for_group:
-            curve = [
+        for scope in scopes:
+            scoped_subset = [
                 row
                 for row in subset
-                if (row["method"], row["evaluation_mode"]) == variant
+                if row.get("evaluation_scope", "all") == scope
             ]
-            if len(curve) != args.threshold_count:
-                raise RuntimeError(f"Wrong threshold count for {variant}, n_seq={n_seq}")
+            variants = {
+                (row["method"], row["evaluation_mode"]) for row in scoped_subset
+            }
+            if n_seq == 0:
+                # Externally merged references may sit next to the swept one.
+                expected_for_group = {SWEPT_REFERENCE} | (variants & EXTERNAL_REFERENCES)
+            else:
+                # CSVs written before a refinement was added lack its rows.
+                expected_for_group = expected_variants | (variants & OPTIONAL_VARIANTS)
+            if variants != expected_for_group or any(
+                row["verification_stage"]
+                != (
+                    "off"
+                    if (row["method"], row["evaluation_mode"]) in EXTERNAL_REFERENCES
+                    else expected_stage
+                )
+                for row in scoped_subset
+            ):
+                raise RuntimeError(
+                    f"Unexpected PR variants for n_seq={n_seq}, scope={scope}"
+                )
+            for variant in expected_for_group:
+                curve = [
+                    row
+                    for row in scoped_subset
+                    if (row["method"], row["evaluation_mode"]) == variant
+                ]
+                if len(curve) != args.threshold_count:
+                    raise RuntimeError(
+                        f"Wrong threshold count for {variant}, n_seq={n_seq}, scope={scope}"
+                    )
 
 
 def write_consolidated(rows: list[dict[str, str]], path: Path) -> None:
@@ -261,6 +331,7 @@ def write_consolidated(rows: list[dict[str, str]], path: Path) -> None:
             int(row["n_seq"]),
             row["method"],
             row["evaluation_mode"],
+            row.get("evaluation_scope", "all"),
             -float(row["threshold"]),
         ),
     )
@@ -291,28 +362,78 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
         matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    matplotlib.rcParams.update(
+        {
+            "font.family": "serif",
+            "font.serif": ["Times New Roman"],
+            "mathtext.fontset": "stix",
+            "font.size": 8,
+            "axes.labelsize": 8,
+            "axes.titlesize": 8,
+            "xtick.labelsize": 7,
+            "ytick.labelsize": 7,
+            "legend.fontsize": 8,
+            "pdf.fonttype": 42,
+            "ps.fonttype": 42,
+        }
+    )
+
+    plot_rows = [
+        row
+        for row in rows
+        if row.get("evaluation_scope", "all") == args.plot_scope
+    ]
+    if not plot_rows:
+        raise RuntimeError(f"No cached PR rows are available for scope={args.plot_scope}")
+
     variants = (
-        ("JIST", "last-frame", "JIST", "#2563eb", "o"),
-        ("JIST", "frame-argmax", "JIST refined (argmax)", "#7c3aed", "D"),
-        ("MixVPR", "last-frame", "MixVPR", "#dc2626", "s"),
+        ("JIST", "last-frame", "JIST", "#2563eb"),
+        ("JIST", "frame-argmax", "Ours", "#7c3aed"),
+        ("JIST", "adaptseq-v2", "AdaptSeq-V2", "#ec4899"),
+        ("MixVPR", "last-frame", "MixVPR", "#dc2626"),
+        ("SALAD", "last-frame", "SALAD", "#059669"),
     )
-    group_sizes = sorted({int(row["n_seq"]) for row in rows if int(row["n_seq"]) > 0})
-    panel_sizes = group_sizes or [0]
-    reference_curve = sorted(
-        (row for row in rows if int(row["n_seq"]) == 0),
-        key=lambda row: float(row["threshold"]),
-        reverse=True,
+    group_sizes = sorted(
+        {int(row["n_seq"]) for row in plot_rows if int(row["n_seq"]) > 0}
     )
-    columns = 2
+    panel_sizes = [n_seq for n_seq in group_sizes if n_seq in (5, 10, 15)] or group_sizes or [0]
+    reference_curves = []
+    for method, mode, label, color, linestyle in REFERENCE_VARIANTS:
+        curve = sorted(
+            (
+                row
+                for row in plot_rows
+                if int(row["n_seq"]) == 0
+                and row["method"] == method
+                and row["evaluation_mode"] == mode
+            ),
+            key=lambda row: float(row["threshold"]),
+            reverse=True,
+        )
+        if curve:
+            reference_curves.append((curve, label, color, linestyle))
+    unknown_references = {
+        (row["method"], row["evaluation_mode"])
+        for row in plot_rows
+        if int(row["n_seq"]) == 0
+    } - {(method, mode) for method, mode, *_ in REFERENCE_VARIANTS}
+    if unknown_references:
+        raise RuntimeError(f"No plot style for n_seq=0 curves: {sorted(unknown_references)}")
+    reference_labels = [label for _, label, _, _ in reference_curves]
     panel_count = len(panel_sizes)
-    panel_rows = math.ceil(panel_count / columns)
-    fig, axes = plt.subplots(panel_rows, columns, figsize=(12.5, 5.2 * panel_rows), squeeze=False)
+    fig, axes = plt.subplots(
+        1,
+        panel_count,
+        figsize=(3.5, 2.35),
+        squeeze=False,
+        sharey=True,
+    )
     for axis, n_seq in zip(axes.flat, panel_sizes, strict=False):
-        for method, mode, label, color, marker in variants if n_seq > 0 else ():
+        for method, mode, label, color in variants if n_seq > 0 else ():
             curve = sorted(
                 (
                     row
-                    for row in rows
+                    for row in plot_rows
                     if int(row["n_seq"]) == n_seq
                     and row["method"] == method
                     and row["evaluation_mode"] == mode
@@ -325,70 +446,90 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
                 for row in curve
                 if math.isfinite(float(row["precision"]))
             ]
+            if not points or points[0] != (0.0, 100.0):
+                points.insert(0, (0.0, 100.0))
             axis.plot(
                 [point[0] for point in points],
                 [point[1] for point in points],
                 color=color,
-                marker=marker,
-                markevery=max(1, len(points) // 8),
-                markersize=5,
-                linewidth=2,
+                linewidth=1.3,
                 label=label,
             )
-        if reference_curve:
+        for reference_curve, label, color, linestyle in reference_curves:
             reference_points = [
                 (100.0 * float(row["recall"]), 100.0 * float(row["precision"]))
                 for row in reference_curve
                 if math.isfinite(float(row["precision"]))
             ]
+            if not reference_points or reference_points[0] != (0.0, 100.0):
+                reference_points.insert(0, (0.0, 100.0))
             axis.plot(
                 [point[0] for point in reference_points],
                 [point[1] for point in reference_points],
-                color="#111827",
-                linestyle="--",
-                linewidth=2.2,
-                label="MixVPR every sampled frame (reference)",
+                color=color,
+                linestyle=linestyle,
+                linewidth=1.4,
+                label=label,
             )
         axis.set_title(
-            f"$n_{{seq}}={n_seq}$" if n_seq > 0 else "Framewise MixVPR reference ($n_{seq}=0$)"
+            rf"$n_{{\mathrm{{seq}}}} = {n_seq}$"
+            if n_seq > 0
+            else r"Per-image references ($n_{\mathrm{seq}} = 0$)"
         )
-        axis.set_xlabel("Temporal-loop recall (%)")
-        axis.set_ylabel("Detection precision (%)")
-        axis.set_xlim(0, 105)
-        axis.set_ylim(0, 105)
-        axis.grid(True, alpha=0.3)
-        axis.legend()
-    for axis in list(axes.flat)[panel_count:]:
-        axis.set_visible(False)
+        axis.set_xlim(-1, 101)
+        axis.set_ylim(-1, 101)
+        axis.set_aspect("equal", adjustable="box")
+        axis.set_xticks(range(0, 101, 50))
+        axis.set_yticks(range(0, 101, 25))
+        axis.grid(True, color="#d1d5db", linewidth=0.45)
+        axis.tick_params(direction="in", length=2.5, width=0.6)
+        for spine in axis.spines.values():
+            spine.set_linewidth(0.7)
 
-    verification_title = (
-        "XFeat + LightGlue + RANSAC verified" if args.verification else "verification-off"
+    handles, labels = axes.flat[0].get_legend_handles_labels()
+    legend_items = dict(zip(labels, handles, strict=True))
+    first_row_labels = tuple(
+        label
+        for label in ("JIST", "MixVPR", "SALAD", "Ours", "AdaptSeq-V2")
+        if label in legend_items
     )
-    fig.suptitle(
-        f"GRACO ground 01-06: {verification_title} precision–recall curves\n"
-        f"fixed 195 trajectory-derived GT loops, n_skip={args.n_skip}, "
-        f"GT={args.positive_distance:g} m/{args.positive_yaw_degrees:g} deg yaw"
-    )
-    fig.text(
-        0.5,
-        0.015,
-        f"JIST thresholds {args.jist_threshold_min:g}–{args.jist_threshold_max:g}; "
-        f"MixVPR thresholds {args.mixvpr_threshold_min:g}–{args.mixvpr_threshold_max:g}; "
-        + (
-            f"verification top-k={args.xfeat_top_k}, matches>={args.verification_min_matches}, "
-            f"inliers>={args.ransac_min_inliers}, ratio>={args.ransac_min_inlier_ratio:g}, "
-            f"threshold={args.ransac_reprojection_threshold:g} px."
-            if args.verification
-            else "XFeat/LightGlue/RANSAC disabled."
-        ),
-        ha="center",
-        fontsize=9,
-    )
-    fig.subplots_adjust(left=0.08, right=0.98, bottom=0.08, top=0.88, hspace=0.3, wspace=0.23)
+    # Five entries only fit the 3.5 in figure with shorter handles.
+    compact_first_row = len(first_row_labels) > 4
+    if first_row_labels:
+        fig.legend(
+            [legend_items[label] for label in first_row_labels],
+            first_row_labels,
+            loc="lower center",
+            bbox_to_anchor=(0.5, 0.080),
+            ncol=len(first_row_labels),
+            frameon=False,
+            handlelength=1.4 if compact_first_row else 2.2,
+            handletextpad=0.4 if compact_first_row else 0.5,
+            columnspacing=0.5 if compact_first_row else 0.65,
+            fontsize=8,
+        )
+    if reference_labels:
+        fig.legend(
+            [legend_items[label] for label in reference_labels],
+            reference_labels,
+            loc="lower center",
+            bbox_to_anchor=(0.5, 0.030),
+            ncol=len(reference_labels),
+            frameon=False,
+            handlelength=2.2,
+            handletextpad=0.5,
+            columnspacing=0.65,
+            fontsize=8,
+        )
+    axes.flat[0].set_ylabel("Precision (%)", labelpad=2)
+    fig.supxlabel("Recall (%)", fontsize=8, y=0.25)
+    fig.subplots_adjust(left=0.12, right=0.985, bottom=0.40, top=0.91, wspace=0.18)
     filename_stem = "pr_curves_verified" if args.verification else "pr_curves_verification_off"
+    if args.plot_scope != "all":
+        filename_stem += f"_{args.plot_scope}"
     png_path = output_dir / f"{filename_stem}.png"
     pdf_path = output_dir / f"{filename_stem}.pdf"
-    fig.savefig(png_path, dpi=180)
+    fig.savefig(png_path, dpi=300)
     fig.savefig(pdf_path)
     if args.show:
         plt.show()
@@ -431,9 +572,14 @@ def main() -> int:
         if args.append and consolidated_path.is_file():
             with consolidated_path.open(newline="", encoding="utf-8") as source:
                 existing_rows = list(csv.DictReader(source))
-            replaced_n_seq = set(args.n_seq)
+            # Replace only the curves this run produced, so externally merged
+            # n_seq = 0 references (CaseVPR) survive a --n-seq 0 rerun.
+            def curve_key(row: dict[str, str]) -> tuple[int, str, str]:
+                return int(row["n_seq"]), row["method"], row["evaluation_mode"]
+
+            replaced_curves = {curve_key(row) for row in rows}
             rows = [
-                row for row in existing_rows if int(row["n_seq"]) not in replaced_n_seq
+                row for row in existing_rows if curve_key(row) not in replaced_curves
             ] + rows
         write_consolidated(rows, consolidated_path)
     validate(rows, args)

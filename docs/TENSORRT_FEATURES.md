@@ -1,4 +1,4 @@
-# TensorRT XFeat, LighterGlue, JIST, and MixVPR
+# TensorRT XFeat, LighterGlue, JIST, MixVPR, and SALAD
 
 The native TensorRT backends load serialized engines directly and do not use
 ONNX Runtime during inference:
@@ -11,7 +11,9 @@ ONNX Runtime during inference:
 - `xfeat::JistTRT` implements the `PlaceRecognizer` interface for the fixed
   five-frame JIST engine.
 - `xfeat::MixVPRTRT` implements the `PlaceRecognizer` interface for the
-  single-image, 4096-dimensional MixVPR engine.
+  single-image MixVPR engine.
+- `xfeat::SaladTRT` implements the `PlaceRecognizer` interface for a
+  single-image DINOv2-B/14 SALAD engine.
 
 Export the official ResNet-50 MixVPR checkpoint before building its engine:
 
@@ -26,6 +28,21 @@ The exporter reproduces the architecture published in the
 fixed `image [1,3,320,320]` and `descriptor [1,4096]` float32 tensors and adds
 the checkpoint SHA-256 to the ONNX metadata.
 
+For SALAD, download the official `dino_salad_512_32` checkpoint from the
+[official model table](https://github.com/serizba/salad#pretrained-models), then
+export the compact 544-D descriptor (32-D global token plus 16 clusters x 32
+dimensions):
+
+```bash
+pixi run -e export python python/export_salad_to_onnx.py \
+  --checkpoint onnx_model/dino_salad_512_32.ckpt
+```
+
+The fixed input is `image [1,3,322,322]` and the output is
+`descriptor [1,544]`. The exporter embeds the official architecture directly,
+loads the checkpoint strictly, and records the source checkpoint SHA-256 in the
+ONNX metadata.
+
 ## Build engines
 
 TensorRT engines are tied to the TensorRT release and target GPU. Build them
@@ -37,6 +54,7 @@ python python/convert_feature_models_to_tensorrt.py \
   --lighterglue onnx_model/lg_320x224_dyn.onnx \
   --jist onnx_model/JIST_r18_512_seqgem_simplified.onnx \
   --mixvpr onnx_model/mixvpr_resnet50_4096d.onnx \
+  --salad onnx_model/dino_salad_512_32_544d.onnx \
   --output-dir onnx_model/trt \
   --min-keypoints 1 \
   --opt-keypoints 500 \
@@ -53,6 +71,7 @@ memory use grows approximately quadratically with the number of keypoints.
 #include "xfeat-cpp/lighterglue_trt.h"
 #include "xfeat-cpp/place_recognition/jist_trt.h"
 #include "xfeat-cpp/place_recognition/mixvpr_trt.h"
+#include "xfeat-cpp/place_recognition/salad_trt.h"
 #include "xfeat-cpp/xfeat_trt.h"
 
 xfeat::XFeatTRT extractor({
@@ -80,6 +99,12 @@ mixvpr_params.model_path =
     "onnx_model/trt/mixvpr_resnet50_4096d_fp16.engine";
 xfeat::MixVPRTRT mixvpr(mixvpr_params);
 cv::Mat place_descriptor = mixvpr.infer(image0);
+
+xfeat::SaladTRT::Params salad_params;
+salad_params.model_path =
+    "onnx_model/trt/dino_salad_512_32_544d_fp16.engine";
+xfeat::SaladTRT salad(salad_params);
+cv::Mat salad_descriptor = salad.infer(image0);
 ```
 
 These classes are available when the project is built with TensorRT and the

@@ -70,6 +70,24 @@ convert-da3 = { cmd = """python python/convert_depth_anything_v3_to_tensorrt.py 
   --output onnx_model/mono_depth/depth_anything_v3/depth_anything_v3.engine \
   --height 280 --width 504""" }
 
+# --- CaseVPR environment: official Python seq2frame pipeline (thirdparty/CaseVPR) ---
+# Reuses the export feature's CUDA PyTorch and adds the packages imported when
+# the casevpr package is loaded.
+[feature.casevpr.dependencies]
+faiss-gpu = ">=1.8"
+scikit-learn = "*"
+pandas = "*"
+matplotlib-base = "*"
+h5py = "*"
+redis-py = "*"
+prettytable = "*"
+transformers = "*"
+pytorch-lightning = "*"
+pytorch-metric-learning = "*"
+tqdm = "*"
+pillow = "*"
+
 [environments]
 default = { features = [], solve-group = "default" }
 export = { features = ["export"], solve-group = "export" }
+casevpr = { features = ["export", "casevpr"], solve-group = "casevpr" }

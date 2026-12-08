@@ -391,6 +391,29 @@ std::vector<int64_t> Engine::tensor_shape(const std::string& name) const {
 
 DataType Engine::tensor_type(const std::string& name) const { return impl_->tensorType(name); }
 
+namespace {
+
+std::vector<int64_t> inputProfileShape(const nvinfer1::ICudaEngine& engine,
+                                       const std::string& name,
+                                       nvinfer1::OptProfileSelector selector) {
+  if (engine.getTensorIOMode(name.c_str()) != nvinfer1::TensorIOMode::kINPUT) {
+    throw std::invalid_argument("Not a TensorRT input tensor: " + name);
+  }
+  const auto shape = toShape(engine.getTensorShape(name.c_str()));
+  if (std::find(shape.begin(), shape.end(), -1) == shape.end()) return shape;
+  return toShape(engine.getProfileShape(name.c_str(), 0, selector));
+}
+
+}  // namespace
+
+std::vector<int64_t> Engine::min_input_shape(const std::string& name) const {
+  return inputProfileShape(*impl_->engine_, name, nvinfer1::OptProfileSelector::kMIN);
+}
+
+std::vector<int64_t> Engine::max_input_shape(const std::string& name) const {
+  return inputProfileShape(*impl_->engine_, name, nvinfer1::OptProfileSelector::kMAX);
+}
+
 const OutputTensor& find_output(const std::vector<OutputTensor>& outputs, const std::string& name) {
   const auto found =
       std::find_if(outputs.begin(), outputs.end(), [&](const OutputTensor& output) { return output.name == name; });

@@ -72,6 +72,12 @@ class Engine {
   std::vector<int64_t> tensor_shape(const std::string& name) const;
   DataType tensor_type(const std::string& name) const;
 
+  // Bounds of an input tensor in optimization profile 0. For a static input both
+  // equal tensor_shape(); dynamic dimensions (-1 in tensor_shape()) get their
+  // profile minimum and maximum.
+  std::vector<int64_t> min_input_shape(const std::string& name) const;
+  std::vector<int64_t> max_input_shape(const std::string& name) const;
+
  private:
   class Impl;
   std::unique_ptr<Impl> impl_;

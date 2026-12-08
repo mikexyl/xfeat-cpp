@@ -22,6 +22,7 @@
 #include "xfeat-cpp/lighterglue_trt.h"
 #include "xfeat-cpp/place_recognition/jist_trt.h"
 #include "xfeat-cpp/place_recognition/mixvpr_trt.h"
+#include "xfeat-cpp/place_recognition/salad_trt.h"
 #include "xfeat-cpp/xfeat_trt.h"
 
 namespace fs = std::filesystem;
@@ -81,13 +82,19 @@ struct Detection {
   double second_time = 0.0;
   double retrieval_score = 0.0;
   bool selected_frame_positive = false;
-  fs::path first_image;
-  fs::path second_image;
+  const fs::path* first_image = nullptr;
+  const fs::path* second_image = nullptr;
 };
 
 enum class EvaluationMode {
   kLastFrame,
   kTemporalAny,
+};
+
+enum class EvaluationScope {
+  kAll,
+  kIntraDataset,
+  kInterDataset,
 };
 
 struct FramePair {
@@ -266,12 +273,13 @@ std::vector<GroundTruthLoop> extractGroundTruthLoops(const std::vector<std::vect
       loop.query_timestamp = query_pose.timestamp;
       for (size_t reference_dataset = 0; reference_dataset <= query_dataset; ++reference_dataset) {
         for (const Pose& reference_pose : trajectories[reference_dataset]) {
-          if (reference_pose.timestamp >= query_pose.timestamp) {
-            break;
-          }
-          if (reference_dataset == query_dataset &&
-              query_pose.timestamp - reference_pose.timestamp < min_time_separation) {
-            continue;
+          if (reference_dataset == query_dataset) {
+            if (reference_pose.timestamp >= query_pose.timestamp) {
+              break;
+            }
+            if (query_pose.timestamp - reference_pose.timestamp < min_time_separation) {
+              continue;
+            }
           }
           const double distance = translationDistance(reference_pose, query_pose);
           const double yaw_difference = yawDifference(reference_pose, query_pose);
@@ -294,11 +302,29 @@ std::vector<Sequence> makeSequences(const std::vector<fs::path>& all_images,
                                     size_t n_skip,
                                     size_t n_seq,
                                     size_t max_sequences,
-                                    double pose_max_dt) {
+                                    double pose_max_dt,
+                                    bool skip_unposed_images,
+                                    size_t* skipped_images) {
+  std::vector<size_t> pose_aligned_indices;
+  pose_aligned_indices.reserve(all_images.size());
+  for (size_t index = 0; index < all_images.size(); ++index) {
+    if (skip_unposed_images) {
+      double pose_dt = 0.0;
+      nearestPose(poses, imageTimestampSeconds(all_images[index]), std::numeric_limits<double>::infinity(), &pose_dt);
+      if (std::abs(pose_dt) > pose_max_dt) {
+        if (skipped_images != nullptr) {
+          ++*skipped_images;
+        }
+        continue;
+      }
+    }
+    pose_aligned_indices.push_back(index);
+  }
+
   std::vector<size_t> sampled_indices;
-  sampled_indices.reserve((all_images.size() + n_skip - 1) / n_skip);
-  for (size_t index = 0; index < all_images.size(); index += n_skip) {
-    sampled_indices.push_back(index);
+  sampled_indices.reserve((pose_aligned_indices.size() + n_skip - 1) / n_skip);
+  for (size_t index = 0; index < pose_aligned_indices.size(); index += n_skip) {
+    sampled_indices.push_back(pose_aligned_indices[index]);
   }
 
   size_t sequence_count = sampled_indices.size() / n_seq;
@@ -389,12 +415,43 @@ Metrics evaluateDetections(const std::vector<Detection>& detections,
   metrics.predicted_positives = detections.size();
 
   const double selected_frame_assignment_tolerance = gt_sample_period;
+  const double recall_tolerance =
+      mode == EvaluationMode::kTemporalAny ? temporal_match_tolerance : selected_frame_assignment_tolerance;
+  const auto dataset_pair_key = [](size_t first_dataset, size_t second_dataset) {
+    return (static_cast<uint64_t>(first_dataset) << 32U) | static_cast<uint64_t>(second_dataset);
+  };
+  std::unordered_map<uint64_t, std::vector<const Detection*>> detections_by_dataset_pair;
+  for (const Detection& detection : detections) {
+    if (mode == EvaluationMode::kTemporalAny || detection.selected_frame_positive) {
+      detections_by_dataset_pair[dataset_pair_key(detection.first_dataset, detection.second_dataset)].push_back(
+          &detection);
+    }
+  }
+  for (auto& [_, pair_detections] : detections_by_dataset_pair) {
+    std::sort(pair_detections.begin(), pair_detections.end(), [](const Detection* lhs, const Detection* rhs) {
+      return lhs->second_time < rhs->second_time;
+    });
+  }
+
   for (const GroundTruthLoop& loop : ground_truth_loops) {
-    const bool detected = std::any_of(detections.begin(), detections.end(), [&](const Detection& detection) {
-      const bool selected_frame_match = detection.selected_frame_positive &&
-                                        detectionMatchesLoop(detection, loop, selected_frame_assignment_tolerance);
-      return selected_frame_match ||
-             (mode == EvaluationMode::kTemporalAny && detectionMatchesLoop(detection, loop, temporal_match_tolerance));
+    const bool detected = std::any_of(loop.references.begin(), loop.references.end(), [&](const auto& reference) {
+      const auto found = detections_by_dataset_pair.find(dataset_pair_key(reference.dataset, loop.query_dataset));
+      if (found == detections_by_dataset_pair.end()) {
+        return false;
+      }
+      const auto& pair_detections = found->second;
+      auto detection = std::lower_bound(
+          pair_detections.begin(),
+          pair_detections.end(),
+          loop.query_timestamp - recall_tolerance,
+          [](const Detection* candidate, double timestamp) { return candidate->second_time < timestamp; });
+      for (; detection != pair_detections.end() && (*detection)->second_time <= loop.query_timestamp + recall_tolerance;
+           ++detection) {
+        if (std::abs((*detection)->first_time - reference.timestamp) <= recall_tolerance) {
+          return true;
+        }
+      }
+      return false;
     });
     metrics.detected_ground_truth_loops += detected;
   }
@@ -448,8 +505,8 @@ RetrievalResult retrieveMethod(const cv::Mat& descriptors,
       detection.selected_frame_positive =
           translationDistance(first_sequence.pose, second_sequence.pose) <= positive_distance &&
           yawDifference(first_sequence.pose, second_sequence.pose) <= positive_yaw_difference;
-      detection.first_image = first_sequence.images.back();
-      detection.second_image = second_sequence.images.back();
+      detection.first_image = &first_sequence.images.back();
+      detection.second_image = &second_sequence.images.back();
       result.detections.push_back(std::move(detection));
     }
   }
@@ -462,21 +519,38 @@ FramePair selectArgmaxFramePair(const std::vector<double>& similarities, size_t 
   return {flat_index / frame_count, flat_index % frame_count};
 }
 
-RetrievalResult retrieveFrameRefinedJist(const cv::Mat& sequence_descriptors,
-                                         const cv::Mat& frame_descriptors,
-                                         const std::vector<Sequence>& sequences,
-                                         size_t jist_input_frames,
-                                         double threshold,
-                                         double positive_distance,
-                                         double positive_yaw_difference,
-                                         double min_time_separation) {
+// One refined JIST match: the image reported in each sequence, given as the
+// index of the sequence that holds it and its offset in that sequence's images.
+struct RefinedFramePair {
+  size_t first_sequence = 0;
+  size_t first_offset = 0;
+  size_t second_sequence = 0;
+  size_t second_offset = 0;
+};
+
+void validateJistDescriptors(const cv::Mat& sequence_descriptors,
+                             const cv::Mat& frame_descriptors,
+                             const std::vector<Sequence>& sequences,
+                             size_t jist_input_frames) {
   if (sequence_descriptors.rows != static_cast<int>(sequences.size()) ||
       frame_descriptors.rows != static_cast<int>(sequences.size() * jist_input_frames) ||
       frame_descriptors.cols != sequence_descriptors.cols) {
     throw std::invalid_argument("JIST sequence/frame descriptors are invalid");
   }
+}
 
-  const std::vector<size_t> frame_offsets = jistFrameOffsets(sequences.front().images.size(), jist_input_frames);
+// Pair loop shared by the JIST refinements. Retrieval and its threshold use
+// the sequence score only; select_frames(first, second) chooses which image
+// pair represents an accepted match, so every refinement has the same
+// detection count at a given threshold.
+template <typename SelectFrames>
+RetrievalResult retrieveRefinedJist(const cv::Mat& sequence_descriptors,
+                                    const std::vector<Sequence>& sequences,
+                                    double threshold,
+                                    double positive_distance,
+                                    double positive_yaw_difference,
+                                    double min_time_separation,
+                                    const SelectFrames& select_frames) {
   RetrievalResult result;
   for (int first = 0; first < sequence_descriptors.rows; ++first) {
     for (int second = first + 1; second < sequence_descriptors.rows; ++second) {
@@ -493,6 +567,238 @@ RetrievalResult retrieveFrameRefinedJist(const cv::Mat& sequence_descriptors,
         continue;
       }
 
+      const RefinedFramePair selected = select_frames(static_cast<size_t>(first), static_cast<size_t>(second));
+      const Sequence& first_selected = sequences[selected.first_sequence];
+      const Sequence& second_selected = sequences[selected.second_sequence];
+      const Pose& first_pose = first_selected.frame_poses[selected.first_offset];
+      const Pose& second_pose = second_selected.frame_poses[selected.second_offset];
+      Detection detection;
+      detection.first_dataset = first_selected.dataset_index;
+      detection.second_dataset = second_selected.dataset_index;
+      detection.first_time = first_selected.frame_timestamps[selected.first_offset];
+      detection.second_time = second_selected.frame_timestamps[selected.second_offset];
+      detection.retrieval_score = retrieval_score;
+      const bool selected_pair_is_temporally_eligible =
+          detection.first_dataset != detection.second_dataset ||
+          detection.second_time - detection.first_time >= min_time_separation;
+      detection.selected_frame_positive = selected_pair_is_temporally_eligible &&
+                                          translationDistance(first_pose, second_pose) <= positive_distance &&
+                                          yawDifference(first_pose, second_pose) <= positive_yaw_difference;
+      detection.first_image = &first_selected.images[selected.first_offset];
+      detection.second_image = &second_selected.images[selected.second_offset];
+      result.detections.push_back(std::move(detection));
+    }
+  }
+  return result;
+}
+
+RetrievalResult retrieveFrameRefinedJist(const cv::Mat& sequence_descriptors,
+                                         const cv::Mat& frame_descriptors,
+                                         const std::vector<Sequence>& sequences,
+                                         size_t jist_input_frames,
+                                         double threshold,
+                                         double positive_distance,
+                                         double positive_yaw_difference,
+                                         double min_time_separation) {
+  validateJistDescriptors(sequence_descriptors, frame_descriptors, sequences, jist_input_frames);
+  const std::vector<size_t> frame_offsets = jistFrameOffsets(sequences.front().images.size(), jist_input_frames);
+  const auto select_argmax = [&](size_t first, size_t second) {
+    std::vector<double> similarities(jist_input_frames * jist_input_frames);
+    for (size_t first_frame = 0; first_frame < jist_input_frames; ++first_frame) {
+      const int first_row = static_cast<int>(first * jist_input_frames + first_frame);
+      for (size_t second_frame = 0; second_frame < jist_input_frames; ++second_frame) {
+        const int second_row = static_cast<int>(second * jist_input_frames + second_frame);
+        similarities[first_frame * jist_input_frames + second_frame] =
+            frame_descriptors.row(first_row).dot(frame_descriptors.row(second_row));
+      }
+    }
+    const FramePair selected = selectArgmaxFramePair(similarities, jist_input_frames);
+    return RefinedFramePair{first, frame_offsets[selected.first], second, frame_offsets[selected.second]};
+  };
+  return retrieveRefinedJist(sequence_descriptors,
+                             sequences,
+                             threshold,
+                             positive_distance,
+                             positive_yaw_difference,
+                             min_time_separation,
+                             select_argmax);
+}
+
+// JIST refinement with CaseVPR's AdaptSeq-V2 sequence-to-frame matcher
+// (thirdparty/CaseVPR/src/casevpr/backend.py, __seq_desc_adaptseq_v2).
+//
+// The later sequence of a pair is the query; its T JIST frames are the
+// columns. The rows are the JIST frames of the earlier sequence's whole
+// dataset in time order, so the alignment can continue into neighbouring
+// groups. With D = 1 - cosine similarity of the frame descriptors:
+//   1. start at the minimum of D over the retrieved group's T rows and all T
+//      columns (first minimum in row-major order; this is the frame-argmax
+//      pair);
+//   2. walk to later columns: at column j + 1 take the row with minimum D in
+//      [aligned(j), aligned(j) + KK - 1];
+//   3. report the query's last frame and the reference frame aligned to it, as
+//      CaseVPR reports the matched database frame for the current frame.
+// Rows are clipped to the reference dataset and, for same-dataset pairs, to
+// frames at least min_time_separation older than the query's last frame, as
+// in CaseVPR's online mode with a temporal exclusion.
+//
+// CaseVPR also walks backwards from the start and sums D along the whole path
+// to re-rank its top-K sequence candidates and to threshold. Here every pair
+// above the sequence-score threshold is a detection, so that path score is
+// unused, and the backward walk, which cannot change the last column, is
+// skipped.
+RetrievalResult retrieveAdaptSeqRefinedJist(const cv::Mat& sequence_descriptors,
+                                            const cv::Mat& frame_descriptors,
+                                            const std::vector<Sequence>& sequences,
+                                            size_t jist_input_frames,
+                                            size_t neighbor_window,
+                                            double threshold,
+                                            double positive_distance,
+                                            double positive_yaw_difference,
+                                            double min_time_separation) {
+  validateJistDescriptors(sequence_descriptors, frame_descriptors, sequences, jist_input_frames);
+  if (neighbor_window == 0) {
+    throw std::invalid_argument("The AdaptSeq-V2 neighbour window must be positive");
+  }
+  const std::vector<size_t> frame_offsets = jistFrameOffsets(sequences.front().images.size(), jist_input_frames);
+
+  // Frame-descriptor rows of each dataset: its sequences are contiguous and
+  // time-ordered, so row r of dataset d is frame r % T of sequence
+  // first_sequence + r / T.
+  struct DatasetRows {
+    size_t first_sequence = 0;
+    std::vector<double> timestamps;
+  };
+  std::vector<DatasetRows> dataset_rows;
+  for (size_t index = 0; index < sequences.size(); ++index) {
+    const Sequence& sequence = sequences[index];
+    if (sequence.dataset_index >= dataset_rows.size()) {
+      dataset_rows.resize(sequence.dataset_index + 1);
+    }
+    DatasetRows& rows = dataset_rows[sequence.dataset_index];
+    if (rows.timestamps.empty()) {
+      rows.first_sequence = index;
+    } else if (rows.first_sequence + rows.timestamps.size() / jist_input_frames != index) {
+      throw std::logic_error("AdaptSeq-V2 needs each dataset's sequences to be contiguous");
+    }
+    for (const size_t offset : frame_offsets) {
+      const double timestamp = sequence.frame_timestamps[offset];
+      if (!rows.timestamps.empty() && timestamp < rows.timestamps.back()) {
+        throw std::logic_error("AdaptSeq-V2 needs each dataset's JIST frames in time order");
+      }
+      rows.timestamps.push_back(timestamp);
+    }
+  }
+
+  const auto select_adaptseq = [&](size_t first, size_t second) {
+    const Sequence& reference = sequences[first];
+    const Sequence& query = sequences[second];
+    const DatasetRows& rows = dataset_rows[reference.dataset_index];
+    size_t row_limit = rows.timestamps.size();
+    if (reference.dataset_index == query.dataset_index) {
+      // Same comparison as the pair filter, so the retrieved group is
+      // always inside the limit.
+      const auto old_enough = [&](double timestamp) { return query.timestamp - timestamp >= min_time_separation; };
+      row_limit = static_cast<size_t>(std::partition_point(rows.timestamps.begin(), rows.timestamps.end(), old_enough) -
+                                      rows.timestamps.begin());
+    }
+    const size_t block_begin = (first - rows.first_sequence) * jist_input_frames;
+    if (block_begin + jist_input_frames > row_limit) {
+      throw std::logic_error("Retrieved JIST group lies outside the AdaptSeq-V2 search range");
+    }
+
+    const int first_dataset_row = static_cast<int>(rows.first_sequence * jist_input_frames);
+    const int first_query_row = static_cast<int>(second * jist_input_frames);
+    const auto distance = [&](size_t row, size_t column) {
+      return 1.0 - frame_descriptors.row(first_dataset_row + static_cast<int>(row))
+                       .dot(frame_descriptors.row(first_query_row + static_cast<int>(column)));
+    };
+
+    size_t aligned_row = block_begin;
+    size_t start_column = 0;
+    double start_distance = std::numeric_limits<double>::infinity();
+    for (size_t row = block_begin; row < block_begin + jist_input_frames; ++row) {
+      for (size_t column = 0; column < jist_input_frames; ++column) {
+        const double value = distance(row, column);
+        if (value < start_distance) {
+          start_distance = value;
+          aligned_row = row;
+          start_column = column;
+        }
+      }
+    }
+
+    for (size_t column = start_column + 1; column < jist_input_frames; ++column) {
+      const size_t window_end = std::min(aligned_row + neighbor_window, row_limit);
+      size_t best_row = aligned_row;
+      double best_distance = distance(aligned_row, column);
+      for (size_t row = aligned_row + 1; row < window_end; ++row) {
+        const double value = distance(row, column);
+        if (value < best_distance) {
+          best_distance = value;
+          best_row = row;
+        }
+      }
+      aligned_row = best_row;
+    }
+
+    return RefinedFramePair{rows.first_sequence + aligned_row / jist_input_frames,
+                            frame_offsets[aligned_row % jist_input_frames],
+                            second,
+                            frame_offsets.back()};
+  };
+  return retrieveRefinedJist(sequence_descriptors,
+                             sequences,
+                             threshold,
+                             positive_distance,
+                             positive_yaw_difference,
+                             min_time_separation,
+                             select_adaptseq);
+}
+
+void writeJistRefinementCandidatesCsv(const fs::path& output_path,
+                                      const cv::Mat& sequence_descriptors,
+                                      const cv::Mat& frame_descriptors,
+                                      const std::vector<Sequence>& sequences,
+                                      const std::vector<Dataset>& datasets,
+                                      size_t jist_input_frames,
+                                      double threshold,
+                                      double positive_distance,
+                                      double positive_yaw_difference,
+                                      double min_time_separation) {
+  if (output_path.empty()) {
+    return;
+  }
+  if (!output_path.parent_path().empty()) {
+    fs::create_directories(output_path.parent_path());
+  }
+  std::ofstream output(output_path);
+  if (!output) {
+    throw std::runtime_error("Failed to open JIST refinement candidate CSV: " + output_path.string());
+  }
+
+  const std::vector<size_t> frame_offsets = jistFrameOffsets(sequences.front().images.size(), jist_input_frames);
+  output << "first_sequence,second_sequence,first_dataset,second_dataset,sequence_score,last_frame_score,"
+            "refined_frame_score,similarity_gain,last_positive,refined_positive,last_distance_m,"
+            "refined_distance_m,last_yaw_degrees,refined_yaw_degrees,first_selected_input_frame,"
+            "second_selected_input_frame,first_selected_offset,second_selected_offset,last_first_timestamp,"
+            "last_second_timestamp,refined_first_timestamp,refined_second_timestamp,last_first_image,"
+            "last_second_image,refined_first_image,refined_second_image\n";
+
+  for (int first = 0; first < sequence_descriptors.rows; ++first) {
+    for (int second = first + 1; second < sequence_descriptors.rows; ++second) {
+      const Sequence& first_sequence = sequences[static_cast<size_t>(first)];
+      const Sequence& second_sequence = sequences[static_cast<size_t>(second)];
+      if (first_sequence.dataset_index == second_sequence.dataset_index &&
+          second_sequence.timestamp - first_sequence.timestamp < min_time_separation) {
+        continue;
+      }
+
+      const double sequence_score = sequence_descriptors.row(first).dot(sequence_descriptors.row(second));
+      if (sequence_score < threshold) {
+        continue;
+      }
+
       std::vector<double> similarities(jist_input_frames * jist_input_frames);
       for (size_t first_frame = 0; first_frame < jist_input_frames; ++first_frame) {
         const int first_row = first * static_cast<int>(jist_input_frames) + static_cast<int>(first_frame);
@@ -506,26 +812,35 @@ RetrievalResult retrieveFrameRefinedJist(const cv::Mat& sequence_descriptors,
       const FramePair selected = selectArgmaxFramePair(similarities, jist_input_frames);
       const size_t first_offset = frame_offsets[selected.first];
       const size_t second_offset = frame_offsets[selected.second];
-      const Pose& first_pose = first_sequence.frame_poses[first_offset];
-      const Pose& second_pose = second_sequence.frame_poses[second_offset];
-      Detection detection;
-      detection.first_dataset = first_sequence.dataset_index;
-      detection.second_dataset = second_sequence.dataset_index;
-      detection.first_time = first_sequence.frame_timestamps[first_offset];
-      detection.second_time = second_sequence.frame_timestamps[second_offset];
-      detection.retrieval_score = retrieval_score;
-      const bool selected_pair_is_temporally_eligible =
-          detection.first_dataset != detection.second_dataset ||
-          detection.second_time - detection.first_time >= min_time_separation;
-      detection.selected_frame_positive = selected_pair_is_temporally_eligible &&
-                                          translationDistance(first_pose, second_pose) <= positive_distance &&
-                                          yawDifference(first_pose, second_pose) <= positive_yaw_difference;
-      detection.first_image = first_sequence.images[first_offset];
-      detection.second_image = second_sequence.images[second_offset];
-      result.detections.push_back(std::move(detection));
+      const Pose& refined_first_pose = first_sequence.frame_poses[first_offset];
+      const Pose& refined_second_pose = second_sequence.frame_poses[second_offset];
+      const double last_distance = translationDistance(first_sequence.pose, second_sequence.pose);
+      const double refined_distance = translationDistance(refined_first_pose, refined_second_pose);
+      const double last_yaw = yawDifference(first_sequence.pose, second_sequence.pose);
+      const double refined_yaw = yawDifference(refined_first_pose, refined_second_pose);
+      const bool last_positive = last_distance <= positive_distance && last_yaw <= positive_yaw_difference;
+      const bool refined_temporally_eligible =
+          first_sequence.dataset_index != second_sequence.dataset_index ||
+          second_sequence.frame_timestamps[second_offset] - first_sequence.frame_timestamps[first_offset] >=
+              min_time_separation;
+      const bool refined_positive = refined_temporally_eligible && refined_distance <= positive_distance &&
+                                    refined_yaw <= positive_yaw_difference;
+      const double last_frame_score = similarities.back();
+      const double refined_frame_score = similarities[selected.first * jist_input_frames + selected.second];
+
+      output << first << ',' << second << ',' << datasets[first_sequence.dataset_index].name << ','
+             << datasets[second_sequence.dataset_index].name << ',' << std::setprecision(9) << sequence_score << ','
+             << last_frame_score << ',' << refined_frame_score << ',' << refined_frame_score - last_frame_score << ','
+             << static_cast<int>(last_positive) << ',' << static_cast<int>(refined_positive) << ',' << last_distance
+             << ',' << refined_distance << ',' << last_yaw * 180.0 / std::acos(-1.0) << ','
+             << refined_yaw * 180.0 / std::acos(-1.0) << ',' << selected.first << ',' << selected.second << ','
+             << first_offset << ',' << second_offset << ',' << first_sequence.timestamp << ','
+             << second_sequence.timestamp << ',' << first_sequence.frame_timestamps[first_offset] << ','
+             << second_sequence.frame_timestamps[second_offset] << ',' << first_sequence.images.back().string() << ','
+             << second_sequence.images.back().string() << ',' << first_sequence.images[first_offset].string() << ','
+             << second_sequence.images[second_offset].string() << '\n';
     }
   }
-  return result;
 }
 
 class GeometricVerifier {
@@ -539,7 +854,10 @@ class GeometricVerifier {
     output.detections.reserve(input.detections.size());
     for (const Detection& detection : input.detections) {
       ++stats_.requested_pairs;
-      if (verify(detection.first_image, detection.second_image)) {
+      if (detection.first_image == nullptr || detection.second_image == nullptr) {
+        throw std::logic_error("Geometric-verification detection has no image path");
+      }
+      if (verify(*detection.first_image, *detection.second_image)) {
         ++stats_.accepted_requests;
         output.detections.push_back(detection);
       }
@@ -661,15 +979,124 @@ MetricRates rates(const Metrics& metrics) {
   return result;
 }
 
-RetrievalResult thresholdRetrieval(const RetrievalResult& retrieval, double threshold) {
-  RetrievalResult filtered;
-  filtered.candidate_pairs = retrieval.candidate_pairs;
-  filtered.detections.reserve(retrieval.detections.size());
-  std::copy_if(retrieval.detections.begin(),
-               retrieval.detections.end(),
-               std::back_inserter(filtered.detections),
-               [threshold](const Detection& detection) { return detection.retrieval_score >= threshold; });
+bool datasetsMatchScope(size_t first_dataset, size_t second_dataset, EvaluationScope scope) {
+  if (scope == EvaluationScope::kAll) {
+    return true;
+  }
+  const bool same_dataset = first_dataset == second_dataset;
+  return scope == EvaluationScope::kIntraDataset ? same_dataset : !same_dataset;
+}
+
+std::string evaluationScopeName(EvaluationScope scope) {
+  if (scope == EvaluationScope::kIntraDataset) {
+    return "intra";
+  }
+  if (scope == EvaluationScope::kInterDataset) {
+    return "inter";
+  }
+  return "all";
+}
+
+std::vector<GroundTruthLoop> filterGroundTruthScope(const std::vector<GroundTruthLoop>& loops, EvaluationScope scope) {
+  if (scope == EvaluationScope::kAll) {
+    return loops;
+  }
+  std::vector<GroundTruthLoop> filtered;
+  filtered.reserve(loops.size());
+  for (const GroundTruthLoop& loop : loops) {
+    GroundTruthLoop scoped_loop;
+    scoped_loop.query_dataset = loop.query_dataset;
+    scoped_loop.query_timestamp = loop.query_timestamp;
+    std::copy_if(loop.references.begin(),
+                 loop.references.end(),
+                 std::back_inserter(scoped_loop.references),
+                 [&](const GroundTruthReference& reference) {
+                   return datasetsMatchScope(reference.dataset, loop.query_dataset, scope);
+                 });
+    if (!scoped_loop.references.empty()) {
+      filtered.push_back(std::move(scoped_loop));
+    }
+  }
   return filtered;
+}
+
+std::vector<Metrics> evaluatePrecisionRecallThresholds(const RetrievalResult& retrieval,
+                                                       const std::vector<GroundTruthLoop>& ground_truth_loops,
+                                                       double assignment_tolerance,
+                                                       const std::vector<double>& thresholds,
+                                                       EvaluationScope scope) {
+  const auto dataset_pair_key = [](size_t first_dataset, size_t second_dataset) {
+    return (static_cast<uint64_t>(first_dataset) << 32U) | static_cast<uint64_t>(second_dataset);
+  };
+  std::vector<double> prediction_scores;
+  std::vector<double> correct_scores;
+  prediction_scores.reserve(retrieval.detections.size());
+  std::unordered_map<uint64_t, std::vector<const Detection*>> correct_by_dataset_pair;
+  for (const Detection& detection : retrieval.detections) {
+    if (!datasetsMatchScope(detection.first_dataset, detection.second_dataset, scope)) {
+      continue;
+    }
+    prediction_scores.push_back(detection.retrieval_score);
+    if (detection.selected_frame_positive) {
+      correct_scores.push_back(detection.retrieval_score);
+      correct_by_dataset_pair[dataset_pair_key(detection.first_dataset, detection.second_dataset)].push_back(
+          &detection);
+    }
+  }
+  for (auto& [_, pair_detections] : correct_by_dataset_pair) {
+    std::sort(pair_detections.begin(), pair_detections.end(), [](const Detection* lhs, const Detection* rhs) {
+      return lhs->second_time < rhs->second_time;
+    });
+  }
+
+  std::vector<double> best_loop_scores;
+  best_loop_scores.reserve(ground_truth_loops.size());
+  for (const GroundTruthLoop& loop : ground_truth_loops) {
+    double best_score = -std::numeric_limits<double>::infinity();
+    for (const GroundTruthReference& reference : loop.references) {
+      const auto found = correct_by_dataset_pair.find(dataset_pair_key(reference.dataset, loop.query_dataset));
+      if (found == correct_by_dataset_pair.end()) {
+        continue;
+      }
+      const auto& pair_detections = found->second;
+      auto detection = std::lower_bound(
+          pair_detections.begin(),
+          pair_detections.end(),
+          loop.query_timestamp - assignment_tolerance,
+          [](const Detection* candidate, double timestamp) { return candidate->second_time < timestamp; });
+      for (; detection != pair_detections.end() &&
+             (*detection)->second_time <= loop.query_timestamp + assignment_tolerance;
+           ++detection) {
+        if (std::abs((*detection)->first_time - reference.timestamp) <= assignment_tolerance) {
+          best_score = std::max(best_score, (*detection)->retrieval_score);
+        }
+      }
+    }
+    best_loop_scores.push_back(best_score);
+  }
+
+  std::sort(prediction_scores.begin(), prediction_scores.end());
+  std::sort(correct_scores.begin(), correct_scores.end());
+  std::sort(best_loop_scores.begin(), best_loop_scores.end());
+  const auto count_at_or_above = [](const std::vector<double>& scores, double threshold) {
+    return static_cast<uint64_t>(
+        std::distance(std::lower_bound(scores.begin(), scores.end(), threshold), scores.end()));
+  };
+
+  std::vector<Metrics> curve;
+  curve.reserve(thresholds.size());
+  for (const double threshold : thresholds) {
+    Metrics metrics;
+    metrics.candidate_pairs = retrieval.candidate_pairs;
+    metrics.ground_truth_loops = ground_truth_loops.size();
+    metrics.predicted_positives = count_at_or_above(prediction_scores, threshold);
+    metrics.correct_predicted_positives = count_at_or_above(correct_scores, threshold);
+    metrics.detected_ground_truth_loops = count_at_or_above(best_loop_scores, threshold);
+    metrics.false_positives = metrics.predicted_positives - metrics.correct_predicted_positives;
+    metrics.false_negatives = metrics.ground_truth_loops - metrics.detected_ground_truth_loops;
+    curve.push_back(metrics);
+  }
+  return curve;
 }
 
 std::vector<double> descendingThresholds(double minimum, double maximum, size_t count) {
@@ -682,6 +1109,150 @@ std::vector<double> descendingThresholds(double minimum, double maximum, size_t 
   return thresholds;
 }
 
+void writePrecisionRecallCurveHeader(std::ostream& output) {
+  output << "method,evaluation_mode,evaluation_scope,verification_stage,n_seq,threshold,candidate_pairs,"
+            "ground_truth_loops,"
+            "detected_ground_truth_loops,correct_predicted_positives,predicted_positives,false_positives,"
+            "false_negatives,recall,precision,f1\n";
+}
+
+void writePrecisionRecallCurveRows(std::ostream& output,
+                                   const std::string& method,
+                                   const std::string& evaluation_mode,
+                                   const std::string& verification_stage,
+                                   size_t n_seq,
+                                   const RetrievalResult& base_retrieval,
+                                   const std::vector<GroundTruthLoop>& ground_truth_loops,
+                                   double gt_sample_period,
+                                   double threshold_minimum,
+                                   double threshold_maximum,
+                                   size_t threshold_count) {
+  for (const EvaluationScope scope :
+       {EvaluationScope::kAll, EvaluationScope::kIntraDataset, EvaluationScope::kInterDataset}) {
+    const std::vector<GroundTruthLoop> scoped_ground_truth = filterGroundTruthScope(ground_truth_loops, scope);
+    const std::vector<double> thresholds = descendingThresholds(threshold_minimum, threshold_maximum, threshold_count);
+    const std::vector<Metrics> curve =
+        evaluatePrecisionRecallThresholds(base_retrieval, scoped_ground_truth, gt_sample_period, thresholds, scope);
+    for (size_t index = 0; index < thresholds.size(); ++index) {
+      const double threshold = thresholds[index];
+      const Metrics& metrics = curve[index];
+      const MetricRates metric_rates = rates(metrics);
+      output << method << ',' << evaluation_mode << ',' << evaluationScopeName(scope) << ',' << verification_stage
+             << ',' << n_seq << ',' << std::setprecision(9) << threshold << ',' << metrics.candidate_pairs << ','
+             << metrics.ground_truth_loops << ',' << metrics.detected_ground_truth_loops << ','
+             << metrics.correct_predicted_positives << ',' << metrics.predicted_positives << ','
+             << metrics.false_positives << ',' << metrics.false_negatives << ',' << metric_rates.recall << ','
+             << metric_rates.precision << ',' << metric_rates.f1 << '\n';
+    }
+  }
+}
+
+std::vector<std::string> splitCsvLine(std::string line) {
+  if (!line.empty() && line.back() == '\r') {
+    line.pop_back();
+  }
+  if (line.find('"') != std::string::npos) {
+    throw std::runtime_error("Quoted CSV fields are not supported in external detections: " + line);
+  }
+  std::vector<std::string> fields;
+  std::string field;
+  std::istringstream stream(line);
+  while (std::getline(stream, field, ',')) {
+    fields.push_back(field);
+  }
+  if (!line.empty() && line.back() == ',') {
+    fields.emplace_back();
+  }
+  return fields;
+}
+
+// Reads detections produced by another pipeline (for example the official
+// CaseVPR Python implementation) and scores them with the same pose, temporal
+// eligibility and GT rules as the built-in methods. Each row is one predicted
+// image pair; its two images must belong to datasets passed with --datasets.
+RetrievalResult readExternalDetections(const fs::path& csv_path,
+                                       const std::vector<Dataset>& datasets,
+                                       double pose_max_dt,
+                                       double positive_distance,
+                                       double positive_yaw_difference,
+                                       double min_time_separation) {
+  std::ifstream input(csv_path);
+  if (!input) {
+    throw std::runtime_error("Failed to open external detections CSV: " + csv_path.string());
+  }
+  std::string line;
+  if (!std::getline(input, line)) {
+    throw std::runtime_error("External detections CSV is empty: " + csv_path.string());
+  }
+  const std::vector<std::string> header = splitCsvLine(line);
+  const auto column = [&](const std::string& name) {
+    const auto found = std::find(header.begin(), header.end(), name);
+    if (found == header.end()) {
+      throw std::runtime_error("External detections CSV lacks column '" + name + "': " + csv_path.string());
+    }
+    return static_cast<size_t>(std::distance(header.begin(), found));
+  };
+  const size_t first_dataset_column = column("first_dataset");
+  const size_t second_dataset_column = column("second_dataset");
+  const size_t first_image_column = column("first_image");
+  const size_t second_image_column = column("second_image");
+  const size_t score_column = column("score");
+
+  std::unordered_map<std::string, size_t> dataset_indices;
+  for (size_t index = 0; index < datasets.size(); ++index) {
+    dataset_indices.emplace(datasets[index].name, index);
+  }
+  const auto dataset_index = [&](const std::string& name) {
+    const auto found = dataset_indices.find(name);
+    if (found == dataset_indices.end()) {
+      throw std::runtime_error("External detection refers to dataset '" + name + "', which is not in --datasets");
+    }
+    return found->second;
+  };
+
+  RetrievalResult result;
+  size_t line_number = 1;
+  while (std::getline(input, line)) {
+    ++line_number;
+    if (line.empty()) {
+      continue;
+    }
+    const std::vector<std::string> fields = splitCsvLine(line);
+    if (fields.size() != header.size()) {
+      throw std::runtime_error("External detections CSV line " + std::to_string(line_number) + " has " +
+                               std::to_string(fields.size()) + " fields; expected " + std::to_string(header.size()));
+    }
+    size_t first_dataset = dataset_index(fields[first_dataset_column]);
+    size_t second_dataset = dataset_index(fields[second_dataset_column]);
+    double first_time = imageTimestampSeconds(fs::path(fields[first_image_column]));
+    double second_time = imageTimestampSeconds(fs::path(fields[second_image_column]));
+    // GT loops are oriented from an earlier-or-equal dataset to the query dataset,
+    // and from an older to a newer image within one dataset.
+    if (first_dataset > second_dataset || (first_dataset == second_dataset && first_time > second_time)) {
+      std::swap(first_dataset, second_dataset);
+      std::swap(first_time, second_time);
+    }
+    const Pose first_pose = nearestPose(datasets[first_dataset].poses, first_time, pose_max_dt, nullptr);
+    const Pose second_pose = nearestPose(datasets[second_dataset].poses, second_time, pose_max_dt, nullptr);
+
+    Detection detection;
+    detection.first_dataset = first_dataset;
+    detection.second_dataset = second_dataset;
+    detection.first_time = first_time;
+    detection.second_time = second_time;
+    detection.retrieval_score = std::stod(fields[score_column]);
+    if (!std::isfinite(detection.retrieval_score)) {
+      throw std::runtime_error("External detection score is not finite on line " + std::to_string(line_number));
+    }
+    const bool temporally_eligible = first_dataset != second_dataset || second_time - first_time >= min_time_separation;
+    detection.selected_frame_positive = temporally_eligible &&
+                                        translationDistance(first_pose, second_pose) <= positive_distance &&
+                                        yawDifference(first_pose, second_pose) <= positive_yaw_difference;
+    result.detections.push_back(detection);
+  }
+  return result;
+}
+
 void writePrecisionRecallCurveCsv(const fs::path& output_path,
                                   size_t n_seq,
                                   const std::vector<GroundTruthLoop>& ground_truth_loops,
@@ -689,11 +1260,15 @@ void writePrecisionRecallCurveCsv(const fs::path& output_path,
                                   double temporal_match_tolerance,
                                   const RetrievalResult& jist_last_retrieval,
                                   const RetrievalResult& jist_frame_argmax_retrieval,
+                                  const RetrievalResult& jist_adaptseq_retrieval,
                                   const RetrievalResult& mixvpr_last_retrieval,
+                                  const RetrievalResult& salad_last_retrieval,
                                   double jist_threshold_minimum,
                                   double jist_threshold_maximum,
                                   double mixvpr_threshold_minimum,
                                   double mixvpr_threshold_maximum,
+                                  double salad_threshold_minimum,
+                                  double salad_threshold_maximum,
                                   size_t threshold_count,
                                   const std::string& verification_stage) {
   if (!output_path.parent_path().empty()) {
@@ -703,41 +1278,39 @@ void writePrecisionRecallCurveCsv(const fs::path& output_path,
   if (!output) {
     throw std::runtime_error("Failed to open precision-recall CSV: " + output_path.string());
   }
-  output << "method,evaluation_mode,verification_stage,n_seq,threshold,candidate_pairs,ground_truth_loops,"
-            "detected_ground_truth_loops,correct_predicted_positives,predicted_positives,false_positives,"
-            "false_negatives,recall,precision,f1\n";
+  writePrecisionRecallCurveHeader(output);
 
   const auto write_curve = [&](const std::string& method,
                                const std::string& evaluation_mode,
                                const RetrievalResult& base_retrieval,
                                double threshold_minimum,
                                double threshold_maximum) {
-    for (const double threshold : descendingThresholds(threshold_minimum, threshold_maximum, threshold_count)) {
-      const RetrievalResult retrieval = thresholdRetrieval(base_retrieval, threshold);
-      const Metrics metrics = evaluateDetections(retrieval.detections,
-                                                 retrieval.candidate_pairs,
-                                                 ground_truth_loops,
-                                                 gt_sample_period,
-                                                 temporal_match_tolerance,
-                                                 EvaluationMode::kLastFrame);
-      const MetricRates metric_rates = rates(metrics);
-      output << method << ',' << evaluation_mode << ',' << verification_stage << ',' << n_seq << ','
-             << std::setprecision(9) << threshold << ',' << metrics.candidate_pairs << ',' << metrics.ground_truth_loops
-             << ',' << metrics.detected_ground_truth_loops << ',' << metrics.correct_predicted_positives << ','
-             << metrics.predicted_positives << ',' << metrics.false_positives << ',' << metrics.false_negatives << ','
-             << metric_rates.recall << ',' << metric_rates.precision << ',' << metric_rates.f1 << '\n';
-    }
+    writePrecisionRecallCurveRows(output,
+                                  method,
+                                  evaluation_mode,
+                                  verification_stage,
+                                  n_seq,
+                                  base_retrieval,
+                                  ground_truth_loops,
+                                  gt_sample_period,
+                                  threshold_minimum,
+                                  threshold_maximum,
+                                  threshold_count);
   };
 
   if (n_seq != 0) {
     write_curve("JIST", "last-frame", jist_last_retrieval, jist_threshold_minimum, jist_threshold_maximum);
     write_curve("JIST", "frame-argmax", jist_frame_argmax_retrieval, jist_threshold_minimum, jist_threshold_maximum);
+    write_curve("JIST", "adaptseq-v2", jist_adaptseq_retrieval, jist_threshold_minimum, jist_threshold_maximum);
   }
   write_curve("MixVPR",
               n_seq == 0 ? "every-frame" : "last-frame",
               mixvpr_last_retrieval,
               mixvpr_threshold_minimum,
               mixvpr_threshold_maximum);
+  if (n_seq != 0) {
+    write_curve("SALAD", "last-frame", salad_last_retrieval, salad_threshold_minimum, salad_threshold_maximum);
+  }
 }
 
 std::string percent(double value) {
@@ -799,12 +1372,18 @@ void writeMetricsCsv(const fs::path& output_path,
                      const Metrics& jist_any_verified_metrics,
                      const Metrics& jist_frame_argmax_metrics,
                      const Metrics& jist_frame_argmax_verified_metrics,
+                     const Metrics& jist_adaptseq_metrics,
+                     const Metrics& jist_adaptseq_verified_metrics,
                      const Metrics& mixvpr_last_metrics,
                      const Metrics& mixvpr_last_verified_metrics,
+                     const Metrics& salad_last_metrics,
+                     const Metrics& salad_last_verified_metrics,
                      double jist_threshold,
                      double mixvpr_threshold,
+                     double salad_threshold,
                      double jist_inference_ms,
                      double mixvpr_inference_ms,
+                     double salad_inference_ms,
                      const VerificationParams& verification_params,
                      const VerificationStats& verification_stats) {
   if (!output_path.parent_path().empty()) {
@@ -854,8 +1433,12 @@ void writeMetricsCsv(const fs::path& output_path,
   write_row("JIST", "temporal-any", "verified", jist_any_verified_metrics, jist_threshold, jist_inference_ms);
   write_row("JIST", "frame-argmax", "retrieval", jist_frame_argmax_metrics, jist_threshold, jist_inference_ms);
   write_row("JIST", "frame-argmax", "verified", jist_frame_argmax_verified_metrics, jist_threshold, jist_inference_ms);
+  write_row("JIST", "adaptseq-v2", "retrieval", jist_adaptseq_metrics, jist_threshold, jist_inference_ms);
+  write_row("JIST", "adaptseq-v2", "verified", jist_adaptseq_verified_metrics, jist_threshold, jist_inference_ms);
   write_row("MixVPR", "last-frame", "retrieval", mixvpr_last_metrics, mixvpr_threshold, mixvpr_inference_ms);
   write_row("MixVPR", "last-frame", "verified", mixvpr_last_verified_metrics, mixvpr_threshold, mixvpr_inference_ms);
+  write_row("SALAD", "last-frame", "retrieval", salad_last_metrics, salad_threshold, salad_inference_ms);
+  write_row("SALAD", "last-frame", "verified", salad_last_verified_metrics, salad_threshold, salad_inference_ms);
 }
 
 }  // namespace
@@ -866,32 +1449,44 @@ int main(int argc, char** argv) {
       "ground-01", "ground-02", "ground-03", "ground-04", "ground-05", "ground-06"};
   fs::path jist_engine_path = "onnx_model/trt/JIST_r18_512_seqgem_frames_fp16.engine";
   fs::path mixvpr_engine_path = "onnx_model/trt/mixvpr_resnet50_512d_fp16.engine";
+  fs::path salad_engine_path = "onnx_model/trt/dino_salad_512_32_544d_fp16.engine";
   fs::path xfeat_engine_path = "onnx_model/trt/xfeat_320x224_fp16.engine";
   fs::path lighterglue_engine_path = "onnx_model/trt/lg_320x224_dyn_fp16.engine";
   size_t n_skip = 5;
   size_t n_seq = 5;
   size_t max_sequences = 0;
   double pose_max_dt = 0.02;
+  bool skip_unposed_images = false;
   double positive_distance = 5.0;
   double positive_yaw_degrees = 30.0;
   double min_time_separation = 30.0;
+  size_t adaptseq_neighbor_window = 4;
   double gt_sample_period = 1.0;
   double temporal_match_tolerance = 5.0;
   VerificationParams verification_params;
   double jist_threshold = 0.9;
   double mixvpr_threshold = 0.6;
+  double salad_threshold = 0.7;
   fs::path metrics_csv;
   fs::path gt_loops_csv;
   fs::path pr_curve_csv;
+  fs::path jist_refinement_candidates_csv;
   size_t pr_threshold_count = 40;
-  double pr_jist_threshold_minimum = 0.8;
+  double pr_jist_threshold_minimum = 0.4;
   double pr_jist_threshold_maximum = 0.99;
   double pr_mixvpr_threshold_minimum = 0.4;
   double pr_mixvpr_threshold_maximum = 0.9;
+  double pr_salad_threshold_minimum = 0.0;
+  double pr_salad_threshold_maximum = 0.95;
   bool pr_verification_enabled = false;
   bool verbose = false;
+  fs::path external_detections_csv;
+  std::string external_method = "External";
+  std::string external_evaluation_mode = "external";
+  double pr_external_threshold_minimum = std::numeric_limits<double>::quiet_NaN();
+  double pr_external_threshold_maximum = std::numeric_limits<double>::quiet_NaN();
 
-  po::options_description options("Multi-dataset JIST versus MixVPR temporal loop-recall benchmark");
+  po::options_description options("Multi-dataset JIST/MixVPR/SALAD temporal loop-recall benchmark");
   options.add_options()("help,h", "Show this help message")(
       "dataset-root", po::value<fs::path>(&dataset_root)->default_value(dataset_root), "Root of the GRACO datasets")(
       "datasets",
@@ -903,6 +1498,9 @@ int main(int argc, char** argv) {
       "mixvpr-engine",
       po::value<fs::path>(&mixvpr_engine_path)->default_value(mixvpr_engine_path),
       "MixVPR ResNet-50 512-D TensorRT engine")(
+      "salad-engine",
+      po::value<fs::path>(&salad_engine_path)->default_value(salad_engine_path),
+      "DINOv2 SALAD compact 544-D TensorRT engine")(
       "xfeat-engine",
       po::value<fs::path>(&xfeat_engine_path)->default_value(xfeat_engine_path),
       "XFeat TensorRT engine used for geometric verification")(
@@ -954,19 +1552,31 @@ int main(int argc, char** argv) {
       "pose-max-dt",
       po::value<double>(&pose_max_dt)->default_value(pose_max_dt),
       "Maximum nearest-pose timestamp error for a sequence's final image")(
+      "skip-unposed-images",
+      po::bool_switch(&skip_unposed_images),
+      "Discard images outside --pose-max-dt before frame downsampling")(
       "jist-threshold",
       po::value<double>(&jist_threshold)->default_value(jist_threshold),
       "JIST cosine-similarity detection threshold")(
       "mixvpr-threshold",
       po::value<double>(&mixvpr_threshold)->default_value(mixvpr_threshold),
       "MixVPR cosine-similarity detection threshold")(
+      "salad-threshold",
+      po::value<double>(&salad_threshold)->default_value(salad_threshold),
+      "SALAD cosine-similarity detection threshold")(
       "max-sequences",
       po::value<size_t>(&max_sequences)->default_value(max_sequences),
       "Process at most this many groups per dataset; 0 processes all complete groups")(
-      "metrics-csv", po::value<fs::path>(&metrics_csv), "Write eight pre/post-verification metric rows to this CSV")(
+      "adaptseq-kk",
+      po::value<size_t>(&adaptseq_neighbor_window)->default_value(adaptseq_neighbor_window),
+      "AdaptSeq-V2 neighbour window (CaseVPR's matching_KK): reference frames searched per query-frame step")(
+      "metrics-csv", po::value<fs::path>(&metrics_csv), "Write the pre/post-verification metric rows to this CSV")(
       "pr-curve-csv",
       po::value<fs::path>(&pr_curve_csv),
       "Write threshold-swept PR rows; verification is controlled by --pr-enable-verification")(
+      "jist-refinement-candidates-csv",
+      po::value<fs::path>(&jist_refinement_candidates_csv),
+      "Write per-retrieval last-frame versus argmax-frame JIST diagnostics")(
       "pr-enable-verification",
       po::bool_switch(&pr_verification_enabled),
       "Apply XFeat/LightGlue/RANSAC once to the PR sweep's lowest-threshold detection sets")(
@@ -985,7 +1595,29 @@ int main(int argc, char** argv) {
       "pr-mixvpr-threshold-max",
       po::value<double>(&pr_mixvpr_threshold_maximum)->default_value(pr_mixvpr_threshold_maximum),
       "Maximum MixVPR threshold for PR sweeping")(
+      "pr-salad-threshold-min",
+      po::value<double>(&pr_salad_threshold_minimum)->default_value(pr_salad_threshold_minimum),
+      "Minimum SALAD threshold for PR sweeping")(
+      "pr-salad-threshold-max",
+      po::value<double>(&pr_salad_threshold_maximum)->default_value(pr_salad_threshold_maximum),
+      "Maximum SALAD threshold for PR sweeping")(
       "gt-loops-csv", po::value<fs::path>(&gt_loops_csv), "Write GT loop queries and radius-search references to CSV")(
+      "external-detections-csv",
+      po::value<fs::path>(&external_detections_csv),
+      "Score detections from another pipeline (columns first_dataset, second_dataset, first_image, second_image, "
+      "score; higher score is more confident) with the built-in GT and PR rules, write --pr-curve-csv, and exit "
+      "without loading any engine")("external-method",
+                                    po::value<std::string>(&external_method)->default_value(external_method),
+                                    "Method name written to the PR CSV for --external-detections-csv")(
+      "external-evaluation-mode",
+      po::value<std::string>(&external_evaluation_mode)->default_value(external_evaluation_mode),
+      "Evaluation-mode name written to the PR CSV for --external-detections-csv")(
+      "pr-external-threshold-min",
+      po::value<double>(&pr_external_threshold_minimum),
+      "Minimum score threshold for external detections; defaults to the lowest detection score")(
+      "pr-external-threshold-max",
+      po::value<double>(&pr_external_threshold_maximum),
+      "Maximum score threshold for external detections; defaults to the highest detection score")(
       "verbose", po::bool_switch(&verbose), "Enable verbose TensorRT logging");
 
   try {
@@ -1003,6 +1635,9 @@ int main(int argc, char** argv) {
     if (n_skip == 0) {
       throw std::invalid_argument("--n-skip must be positive");
     }
+    if (adaptseq_neighbor_window == 0) {
+      throw std::invalid_argument("--adaptseq-kk must be positive");
+    }
     if (n_seq == 0 && pr_curve_csv.empty()) {
       throw std::invalid_argument("--n-seq=0 is the framewise MixVPR PR reference and requires --pr-curve-csv");
     }
@@ -1013,7 +1648,8 @@ int main(int argc, char** argv) {
     if (temporal_match_tolerance < gt_sample_period) {
       throw std::invalid_argument("--temporal-match-tolerance must be at least --gt-sample-period");
     }
-    if (jist_threshold < -1.0 || jist_threshold > 1.0 || mixvpr_threshold < -1.0 || mixvpr_threshold > 1.0) {
+    if (jist_threshold < -1.0 || jist_threshold > 1.0 || mixvpr_threshold < -1.0 || mixvpr_threshold > 1.0 ||
+        salad_threshold < -1.0 || salad_threshold > 1.0) {
       throw std::invalid_argument("Cosine-similarity thresholds must be in [-1, 1]");
     }
     if (verification_params.xfeat_top_k <= 0 || verification_params.minimum_matches < 8 ||
@@ -1025,7 +1661,9 @@ int main(int argc, char** argv) {
     }
     if (pr_threshold_count < 2 || pr_jist_threshold_minimum < -1.0 || pr_jist_threshold_maximum > 1.0 ||
         pr_jist_threshold_minimum >= pr_jist_threshold_maximum || pr_mixvpr_threshold_minimum < -1.0 ||
-        pr_mixvpr_threshold_maximum > 1.0 || pr_mixvpr_threshold_minimum >= pr_mixvpr_threshold_maximum) {
+        pr_mixvpr_threshold_maximum > 1.0 || pr_mixvpr_threshold_minimum >= pr_mixvpr_threshold_maximum ||
+        pr_salad_threshold_minimum < -1.0 || pr_salad_threshold_maximum > 1.0 ||
+        pr_salad_threshold_minimum >= pr_salad_threshold_maximum) {
       throw std::invalid_argument("Precision-recall threshold sweep parameters are invalid");
     }
 
@@ -1090,6 +1728,67 @@ int main(int argc, char** argv) {
       throw std::runtime_error("No GT loop queries were found; adjust --positive-distance or GT settings");
     }
 
+    if (!external_detections_csv.empty()) {
+      if (pr_curve_csv.empty()) {
+        throw std::invalid_argument("--external-detections-csv requires --pr-curve-csv");
+      }
+      const RetrievalResult external = readExternalDetections(external_detections_csv,
+                                                              datasets,
+                                                              pose_max_dt,
+                                                              positive_distance,
+                                                              positive_yaw_difference,
+                                                              min_time_separation);
+      if (external.detections.empty()) {
+        throw std::runtime_error("External detections CSV has no detections: " + external_detections_csv.string());
+      }
+      double threshold_minimum = pr_external_threshold_minimum;
+      double threshold_maximum = pr_external_threshold_maximum;
+      const auto [lowest, highest] = std::minmax_element(
+          external.detections.begin(), external.detections.end(), [](const Detection& lhs, const Detection& rhs) {
+            return lhs.retrieval_score < rhs.retrieval_score;
+          });
+      if (!std::isfinite(threshold_minimum)) {
+        threshold_minimum = lowest->retrieval_score;
+      }
+      if (!std::isfinite(threshold_maximum)) {
+        threshold_maximum = highest->retrieval_score;
+      }
+      if (!(threshold_minimum < threshold_maximum)) {
+        throw std::invalid_argument("External PR threshold range is empty");
+      }
+      const auto correct = std::count_if(external.detections.begin(),
+                                         external.detections.end(),
+                                         [](const Detection& detection) { return detection.selected_frame_positive; });
+      if (!pr_curve_csv.parent_path().empty()) {
+        fs::create_directories(pr_curve_csv.parent_path());
+      }
+      std::ofstream output(pr_curve_csv);
+      if (!output) {
+        throw std::runtime_error("Failed to open precision-recall CSV: " + pr_curve_csv.string());
+      }
+      writePrecisionRecallCurveHeader(output);
+      writePrecisionRecallCurveRows(output,
+                                    external_method,
+                                    external_evaluation_mode,
+                                    "off",
+                                    n_seq,
+                                    external,
+                                    ground_truth_loops,
+                                    gt_sample_period,
+                                    threshold_minimum,
+                                    threshold_maximum,
+                                    pr_threshold_count);
+      std::cout << "External detections (" << external_method << ", " << external_evaluation_mode << ")\n"
+                << "  Source:            " << external_detections_csv << '\n'
+                << "  Detections:        " << external.detections.size() << " (" << correct
+                << " pass the pose/temporal rules)\n"
+                << "  Score range:       " << lowest->retrieval_score << " -> " << highest->retrieval_score << '\n'
+                << "  Thresholds:        " << threshold_maximum << " -> " << threshold_minimum << ", "
+                << pr_threshold_count << " points\n"
+                << "  Wrote PR CSV:      " << pr_curve_csv << '\n';
+      return 0;
+    }
+
     std::vector<Sequence> sequences;
     size_t source_image_count = 0;
     double maximum_pose_dt = 0.0;
@@ -1099,15 +1798,27 @@ int main(int argc, char** argv) {
       const std::vector<fs::path> images = listImages(dataset.image_dir);
       source_image_count += images.size();
       const size_t logical_group_size = n_seq == 0 ? 1 : n_seq;
-      std::vector<Sequence> dataset_sequences =
-          makeSequences(images, dataset.poses, dataset_index, n_skip, logical_group_size, max_sequences, pose_max_dt);
+      size_t skipped_images = 0;
+      std::vector<Sequence> dataset_sequences = makeSequences(images,
+                                                              dataset.poses,
+                                                              dataset_index,
+                                                              n_skip,
+                                                              logical_group_size,
+                                                              max_sequences,
+                                                              pose_max_dt,
+                                                              skip_unposed_images,
+                                                              &skipped_images);
       for (const Sequence& sequence : dataset_sequences) {
         for (const double pose_dt : sequence.frame_pose_dts) {
           maximum_pose_dt = std::max(maximum_pose_dt, std::abs(pose_dt));
         }
       }
       std::cout << "  " << std::left << std::setw(12) << dataset.name << std::right << std::setw(7) << images.size()
-                << " images -> " << dataset_sequences.size() << " groups\n";
+                << " images";
+      if (skip_unposed_images) {
+        std::cout << " (skipped " << skipped_images << " without nearby GT)";
+      }
+      std::cout << " -> " << dataset_sequences.size() << " groups\n";
       sequences.insert(sequences.end(),
                        std::make_move_iterator(dataset_sequences.begin()),
                        std::make_move_iterator(dataset_sequences.end()));
@@ -1131,6 +1842,9 @@ int main(int argc, char** argv) {
     }
     if (n_seq != 0 && !fs::is_regular_file(jist_engine_path)) {
       throw std::runtime_error("JIST TensorRT engine is not readable: " + jist_engine_path.string());
+    }
+    if (n_seq != 0 && !fs::is_regular_file(salad_engine_path)) {
+      throw std::runtime_error("SALAD TensorRT engine is not readable: " + salad_engine_path.string());
     }
 
     if (n_seq == 0) {
@@ -1212,11 +1926,15 @@ int main(int argc, char** argv) {
                                    temporal_match_tolerance,
                                    empty_retrieval,
                                    empty_retrieval,
+                                   empty_retrieval,
                                    mixvpr_output,
+                                   empty_retrieval,
                                    pr_jist_threshold_minimum,
                                    pr_jist_threshold_maximum,
                                    pr_mixvpr_threshold_minimum,
                                    pr_mixvpr_threshold_maximum,
+                                   pr_salad_threshold_minimum,
+                                   pr_salad_threshold_maximum,
                                    pr_threshold_count,
                                    verification_stage);
       std::cout << "  Inference:        " << mixvpr_inference_ms << " ms\n"
@@ -1241,6 +1959,40 @@ int main(int argc, char** argv) {
       throw std::runtime_error("JIST engine must expose normalized [sequence, 512] frame descriptors");
     }
 
+    // A candidate export without metric outputs is a lightweight qualitative
+    // probe: only JIST is needed, so avoid loading and running the baselines.
+    if (!jist_refinement_candidates_csv.empty() && pr_curve_csv.empty() && metrics_csv.empty()) {
+      cv::Mat jist_descriptors(static_cast<int>(sequences.size()), jist.get_descriptor_dim(), CV_32F);
+      cv::Mat jist_frame_descriptors(
+          static_cast<int>(sequences.size() * jist_input_frames), jist.get_descriptor_dim(), CV_32F);
+      std::cout << "JIST-only TensorRT refinement probe\n"
+                << "  JIST: " << jist_input_frames << " uniformly spaced images across each logical group\n"
+                << "  Extracting " << sequences.size() << " descriptor sets...\n";
+      for (size_t index = 0; index < sequences.size(); ++index) {
+        const std::vector<cv::Mat> images = loadJistImages(sequences[index], jist_input_frames);
+        const xfeat::JistTRT::InferenceResult result = jist.infer_with_frame_descriptors(images);
+        result.sequence_descriptor.copyTo(jist_descriptors.row(static_cast<int>(index)));
+        const int first_frame_row = static_cast<int>(index * jist_input_frames);
+        result.frame_descriptors.copyTo(
+            jist_frame_descriptors.rowRange(first_frame_row, first_frame_row + static_cast<int>(jist_input_frames)));
+        if ((index + 1) % 50 == 0 || index + 1 == sequences.size()) {
+          std::cout << "    " << (index + 1) << " / " << sequences.size() << '\n';
+        }
+      }
+      writeJistRefinementCandidatesCsv(jist_refinement_candidates_csv,
+                                       jist_descriptors,
+                                       jist_frame_descriptors,
+                                       sequences,
+                                       datasets,
+                                       jist_input_frames,
+                                       jist_threshold,
+                                       positive_distance,
+                                       positive_yaw_difference,
+                                       min_time_separation);
+      std::cout << "  Wrote JIST refinement candidates: " << jist_refinement_candidates_csv << '\n';
+      return 0;
+    }
+
     xfeat::MixVPRTRT::Params mixvpr_params;
     mixvpr_params.model_path = mixvpr_engine_path.string();
     mixvpr_params.verbose = verbose;
@@ -1250,17 +2002,29 @@ int main(int argc, char** argv) {
                                std::to_string(mixvpr.get_descriptor_dim()));
     }
 
+    xfeat::SaladTRT::Params salad_params;
+    salad_params.model_path = salad_engine_path.string();
+    salad_params.verbose = verbose;
+    xfeat::SaladTRT salad(salad_params);
+    if (salad.get_descriptor_dim() != 544) {
+      throw std::runtime_error("Compact SALAD engine must have a 544-D output; loaded engine reports " +
+                               std::to_string(salad.get_descriptor_dim()));
+    }
+
     cv::Mat jist_descriptors(static_cast<int>(sequences.size()), jist.get_descriptor_dim(), CV_32F);
     cv::Mat jist_frame_descriptors(
         static_cast<int>(sequences.size() * jist_input_frames), jist.get_descriptor_dim(), CV_32F);
     cv::Mat mixvpr_descriptors(static_cast<int>(sequences.size()), mixvpr.get_descriptor_dim(), CV_32F);
+    cv::Mat salad_descriptors(static_cast<int>(sequences.size()), salad.get_descriptor_dim(), CV_32F);
     double jist_inference_ms = 0.0;
     double mixvpr_inference_ms = 0.0;
+    double salad_inference_ms = 0.0;
 
-    std::cout << "TensorRT inference (both FP16 engines with FP32 I/O)\n"
+    std::cout << "TensorRT inference (FP16 engines with FP32 I/O)\n"
               << "  JIST:   " << jist_input_frames << " uniformly spaced images across each logical group\n"
               << "  MixVPR: final image of the same logical group\n"
-              << "  Extracting " << sequences.size() << " descriptor pairs...\n";
+              << "  SALAD:  final image of the same logical group\n"
+              << "  Extracting " << sequences.size() << " descriptor sets...\n";
     for (size_t index = 0; index < sequences.size(); ++index) {
       const std::vector<cv::Mat> images = loadJistImages(sequences[index], jist_input_frames);
 
@@ -1278,9 +2042,28 @@ int main(int argc, char** argv) {
           std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       mixvpr_descriptor.copyTo(mixvpr_descriptors.row(static_cast<int>(index)));
 
+      start = std::chrono::steady_clock::now();
+      cv::Mat salad_descriptor = salad.infer(images.back());
+      salad_inference_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+      salad_descriptor.copyTo(salad_descriptors.row(static_cast<int>(index)));
+
       if ((index + 1) % 50 == 0 || index + 1 == sequences.size()) {
         std::cout << "    " << (index + 1) << " / " << sequences.size() << '\n';
       }
+    }
+
+    writeJistRefinementCandidatesCsv(jist_refinement_candidates_csv,
+                                     jist_descriptors,
+                                     jist_frame_descriptors,
+                                     sequences,
+                                     datasets,
+                                     jist_input_frames,
+                                     jist_threshold,
+                                     positive_distance,
+                                     positive_yaw_difference,
+                                     min_time_separation);
+    if (!jist_refinement_candidates_csv.empty()) {
+      std::cout << "  Wrote JIST refinement candidates: " << jist_refinement_candidates_csv << '\n';
     }
 
     if (!pr_curve_csv.empty()) {
@@ -1288,6 +2071,7 @@ int main(int argc, char** argv) {
                 << "  JIST thresholds:   " << pr_jist_threshold_maximum << " -> " << pr_jist_threshold_minimum << '\n'
                 << "  MixVPR thresholds: " << pr_mixvpr_threshold_maximum << " -> " << pr_mixvpr_threshold_minimum
                 << '\n'
+                << "  SALAD thresholds:  " << pr_salad_threshold_maximum << " -> " << pr_salad_threshold_minimum << '\n'
                 << "  Points per curve:  " << pr_threshold_count << '\n';
       const RetrievalResult jist_last_pr = retrieveMethod(jist_descriptors,
                                                           sequences,
@@ -1303,15 +2087,32 @@ int main(int argc, char** argv) {
                                                                             positive_distance,
                                                                             positive_yaw_difference,
                                                                             min_time_separation);
+      const RetrievalResult jist_adaptseq_pr = retrieveAdaptSeqRefinedJist(jist_descriptors,
+                                                                           jist_frame_descriptors,
+                                                                           sequences,
+                                                                           jist_input_frames,
+                                                                           adaptseq_neighbor_window,
+                                                                           pr_jist_threshold_minimum,
+                                                                           positive_distance,
+                                                                           positive_yaw_difference,
+                                                                           min_time_separation);
       const RetrievalResult mixvpr_last_pr = retrieveMethod(mixvpr_descriptors,
                                                             sequences,
                                                             pr_mixvpr_threshold_minimum,
                                                             positive_distance,
                                                             positive_yaw_difference,
                                                             min_time_separation);
+      const RetrievalResult salad_last_pr = retrieveMethod(salad_descriptors,
+                                                           sequences,
+                                                           pr_salad_threshold_minimum,
+                                                           positive_distance,
+                                                           positive_yaw_difference,
+                                                           min_time_separation);
       const auto write_pr_curves = [&](const RetrievalResult& jist_last,
                                        const RetrievalResult& jist_refined,
+                                       const RetrievalResult& jist_adaptseq,
                                        const RetrievalResult& mixvpr_last,
+                                       const RetrievalResult& salad_last,
                                        const std::string& verification_stage) {
         writePrecisionRecallCurveCsv(pr_curve_csv,
                                      n_seq,
@@ -1320,17 +2121,23 @@ int main(int argc, char** argv) {
                                      temporal_match_tolerance,
                                      jist_last,
                                      jist_refined,
+                                     jist_adaptseq,
                                      mixvpr_last,
+                                     salad_last,
                                      pr_jist_threshold_minimum,
                                      pr_jist_threshold_maximum,
                                      pr_mixvpr_threshold_minimum,
                                      pr_mixvpr_threshold_maximum,
+                                     pr_salad_threshold_minimum,
+                                     pr_salad_threshold_maximum,
                                      pr_threshold_count,
                                      verification_stage);
       };
       std::cout << "  Base detections: JIST=" << jist_last_pr.detections.size()
                 << ", JIST-refined=" << jist_frame_argmax_pr.detections.size()
-                << ", MixVPR=" << mixvpr_last_pr.detections.size() << '\n';
+                << ", JIST-AdaptSeq-V2=" << jist_adaptseq_pr.detections.size()
+                << ", MixVPR=" << mixvpr_last_pr.detections.size() << ", SALAD=" << salad_last_pr.detections.size()
+                << '\n';
 
       if (pr_verification_enabled) {
         if (!fs::is_regular_file(xfeat_engine_path)) {
@@ -1348,18 +2155,27 @@ int main(int argc, char** argv) {
         GeometricVerifier verifier(xfeat_extractor, lighterglue, verification_params);
         const RetrievalResult jist_last_verified = verifier.filter(jist_last_pr);
         const RetrievalResult jist_frame_argmax_verified = verifier.filter(jist_frame_argmax_pr);
+        const RetrievalResult jist_adaptseq_verified = verifier.filter(jist_adaptseq_pr);
         const RetrievalResult mixvpr_last_verified = verifier.filter(mixvpr_last_pr);
+        const RetrievalResult salad_last_verified = verifier.filter(salad_last_pr);
         const VerificationStats& stats = verifier.stats();
-        write_pr_curves(jist_last_verified, jist_frame_argmax_verified, mixvpr_last_verified, "verified");
+        write_pr_curves(jist_last_verified,
+                        jist_frame_argmax_verified,
+                        jist_adaptseq_verified,
+                        mixvpr_last_verified,
+                        salad_last_verified,
+                        "verified");
         const double verification_ms = stats.feature_extraction_ms + stats.lighterglue_ms + stats.ransac_ms;
         std::cout << "  Verified detections: JIST=" << jist_last_verified.detections.size()
                   << ", JIST-refined=" << jist_frame_argmax_verified.detections.size()
-                  << ", MixVPR=" << mixvpr_last_verified.detections.size() << '\n'
+                  << ", JIST-AdaptSeq-V2=" << jist_adaptseq_verified.detections.size()
+                  << ", MixVPR=" << mixvpr_last_verified.detections.size()
+                  << ", SALAD=" << salad_last_verified.detections.size() << '\n'
                   << "  Verification work: requested=" << stats.requested_pairs << ", unique=" << stats.unique_pairs
                   << ", pair-cache-hits=" << stats.pair_cache_hits << ", XFeat-images=" << stats.feature_extractions
                   << ", timed-ms=" << verification_ms << '\n';
       } else {
-        write_pr_curves(jist_last_pr, jist_frame_argmax_pr, mixvpr_last_pr, "off");
+        write_pr_curves(jist_last_pr, jist_frame_argmax_pr, jist_adaptseq_pr, mixvpr_last_pr, salad_last_pr, "off");
         std::cout << "  Verification: OFF (XFeat/LightGlue engines were not loaded)\n";
       }
       std::cout << "  Wrote PR CSV: " << pr_curve_csv << '\n';
@@ -1376,12 +2192,23 @@ int main(int argc, char** argv) {
                                                                                  positive_distance,
                                                                                  positive_yaw_difference,
                                                                                  min_time_separation);
+    const RetrievalResult jist_adaptseq_retrieval = retrieveAdaptSeqRefinedJist(jist_descriptors,
+                                                                                jist_frame_descriptors,
+                                                                                sequences,
+                                                                                jist_input_frames,
+                                                                                adaptseq_neighbor_window,
+                                                                                jist_threshold,
+                                                                                positive_distance,
+                                                                                positive_yaw_difference,
+                                                                                min_time_separation);
     const RetrievalResult mixvpr_last_retrieval = retrieveMethod(mixvpr_descriptors,
                                                                  sequences,
                                                                  mixvpr_threshold,
                                                                  positive_distance,
                                                                  positive_yaw_difference,
                                                                  min_time_separation);
+    const RetrievalResult salad_last_retrieval = retrieveMethod(
+        salad_descriptors, sequences, salad_threshold, positive_distance, positive_yaw_difference, min_time_separation);
 
     if (!fs::is_regular_file(xfeat_engine_path)) {
       throw std::runtime_error("XFeat TensorRT engine is not readable: " + xfeat_engine_path.string());
@@ -1406,7 +2233,9 @@ int main(int argc, char** argv) {
               << "  RANSAC threshold:    " << verification_params.ransac_reprojection_threshold << " px\n";
     const RetrievalResult jist_last_verified = verifier.filter(jist_last_retrieval);
     const RetrievalResult jist_frame_argmax_verified = verifier.filter(jist_frame_argmax_retrieval);
+    const RetrievalResult jist_adaptseq_verified = verifier.filter(jist_adaptseq_retrieval);
     const RetrievalResult mixvpr_last_verified = verifier.filter(mixvpr_last_retrieval);
+    const RetrievalResult salad_last_verified = verifier.filter(salad_last_retrieval);
     const VerificationStats& verification_stats = verifier.stats();
 
     const auto evaluate = [&](const RetrievalResult& retrieval, EvaluationMode mode) {
@@ -1423,8 +2252,12 @@ int main(int argc, char** argv) {
     const Metrics jist_any_verified_metrics = evaluate(jist_last_verified, EvaluationMode::kTemporalAny);
     const Metrics jist_frame_argmax_metrics = evaluate(jist_frame_argmax_retrieval, EvaluationMode::kLastFrame);
     const Metrics jist_frame_argmax_verified_metrics = evaluate(jist_frame_argmax_verified, EvaluationMode::kLastFrame);
+    const Metrics jist_adaptseq_metrics = evaluate(jist_adaptseq_retrieval, EvaluationMode::kLastFrame);
+    const Metrics jist_adaptseq_verified_metrics = evaluate(jist_adaptseq_verified, EvaluationMode::kLastFrame);
     const Metrics mixvpr_last_metrics = evaluate(mixvpr_last_retrieval, EvaluationMode::kLastFrame);
     const Metrics mixvpr_last_verified_metrics = evaluate(mixvpr_last_verified, EvaluationMode::kLastFrame);
+    const Metrics salad_last_metrics = evaluate(salad_last_retrieval, EvaluationMode::kLastFrame);
+    const Metrics salad_last_verified_metrics = evaluate(salad_last_verified, EvaluationMode::kLastFrame);
 
     const MetricRates jist_last_rates = rates(jist_last_metrics);
     const MetricRates jist_any_rates = rates(jist_any_metrics);
@@ -1434,7 +2267,9 @@ int main(int argc, char** argv) {
     }
     if (jist_last_verified_metrics.predicted_positives > jist_last_metrics.predicted_positives ||
         jist_frame_argmax_verified_metrics.predicted_positives > jist_frame_argmax_metrics.predicted_positives ||
-        mixvpr_last_verified_metrics.predicted_positives > mixvpr_last_metrics.predicted_positives) {
+        jist_adaptseq_verified_metrics.predicted_positives > jist_adaptseq_metrics.predicted_positives ||
+        mixvpr_last_verified_metrics.predicted_positives > mixvpr_last_metrics.predicted_positives ||
+        salad_last_verified_metrics.predicted_positives > salad_last_metrics.predicted_positives) {
       throw std::logic_error("Geometric verification cannot add retrieval detections");
     }
 
@@ -1442,6 +2277,8 @@ int main(int argc, char** argv) {
               << "  JIST:   " << std::fixed << std::setprecision(2) << jist_inference_ms << " ms total, "
               << jist_inference_ms / sequences.size() << " ms/group\n"
               << "  MixVPR: " << mixvpr_inference_ms << " ms total, " << mixvpr_inference_ms / sequences.size()
+              << " ms/final frame\n"
+              << "  SALAD:  " << salad_inference_ms << " ms total, " << salad_inference_ms / sequences.size()
               << " ms/final frame\n\n";
 
     const double verification_ms =
@@ -1467,8 +2304,12 @@ int main(int argc, char** argv) {
     printMetrics("JIST-any+GV", jist_threshold, jist_any_verified_metrics);
     printMetrics("JIST-frame-argmax", jist_threshold, jist_frame_argmax_metrics);
     printMetrics("JIST-argmax+GV", jist_threshold, jist_frame_argmax_verified_metrics);
+    printMetrics("JIST-AdaptSeq-V2", jist_threshold, jist_adaptseq_metrics);
+    printMetrics("JIST-AdaptSeq+GV", jist_threshold, jist_adaptseq_verified_metrics);
     printMetrics("MixVPR-last", mixvpr_threshold, mixvpr_last_metrics);
     printMetrics("MixVPR-last+GV", mixvpr_threshold, mixvpr_last_verified_metrics);
+    printMetrics("SALAD-last", salad_threshold, salad_last_metrics);
+    printMetrics("SALAD-last+GV", salad_threshold, salad_last_verified_metrics);
 
     if (!metrics_csv.empty()) {
       writeMetricsCsv(metrics_csv,
@@ -1486,12 +2327,18 @@ int main(int argc, char** argv) {
                       jist_any_verified_metrics,
                       jist_frame_argmax_metrics,
                       jist_frame_argmax_verified_metrics,
+                      jist_adaptseq_metrics,
+                      jist_adaptseq_verified_metrics,
                       mixvpr_last_metrics,
                       mixvpr_last_verified_metrics,
+                      salad_last_metrics,
+                      salad_last_verified_metrics,
                       jist_threshold,
                       mixvpr_threshold,
+                      salad_threshold,
                       jist_inference_ms,
                       mixvpr_inference_ms,
+                      salad_inference_ms,
                       verification_params,
                       verification_stats);
       std::cout << "\nWrote metrics CSV: " << metrics_csv << '\n';

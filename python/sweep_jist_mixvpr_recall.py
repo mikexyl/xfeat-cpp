@@ -49,6 +49,11 @@ def parse_args() -> argparse.Namespace:
         default=Path("onnx_model/trt/mixvpr_resnet50_512d_fp16.engine"),
     )
     parser.add_argument(
+        "--salad-engine",
+        type=Path,
+        default=Path("onnx_model/trt/dino_salad_512_32_544d_fp16.engine"),
+    )
+    parser.add_argument(
         "--xfeat-engine",
         type=Path,
         default=Path("onnx_model/trt/xfeat_320x224_fp16.engine"),
@@ -75,6 +80,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--pose-max-dt", type=float, default=0.02)
     parser.add_argument("--jist-threshold", type=float, default=0.9)
     parser.add_argument("--mixvpr-threshold", type=float, default=0.6)
+    parser.add_argument("--salad-threshold", type=float, default=0.7)
     parser.add_argument(
         "--jobs",
         type=int,
@@ -121,6 +127,15 @@ def parse_args() -> argparse.Namespace:
         )
     if args.jobs <= 0:
         parser.error("--jobs must be positive")
+    if any(
+        not -1 <= threshold <= 1
+        for threshold in (
+            args.jist_threshold,
+            args.mixvpr_threshold,
+            args.salad_threshold,
+        )
+    ):
+        parser.error("VPR thresholds must be in [-1, 1]")
     if (
         args.xfeat_top_k <= 0
         or args.verification_min_matches < 8
@@ -153,6 +168,8 @@ def run_benchmark(args: argparse.Namespace, n_seq: int, output_dir: Path) -> lis
         str(args.jist_engine),
         "--mixvpr-engine",
         str(args.mixvpr_engine),
+        "--salad-engine",
+        str(args.salad_engine),
         "--xfeat-engine",
         str(args.xfeat_engine),
         "--lighterglue-engine",
@@ -191,6 +208,8 @@ def run_benchmark(args: argparse.Namespace, n_seq: int, output_dir: Path) -> lis
         str(args.jist_threshold),
         "--mixvpr-threshold",
         str(args.mixvpr_threshold),
+        "--salad-threshold",
+        str(args.salad_threshold),
         "--max-sequences",
         str(args.max_sequences),
         "--metrics-csv",
@@ -227,7 +246,9 @@ def run_benchmark(args: argparse.Namespace, n_seq: int, output_dir: Path) -> lis
             ("JIST", "last-frame"),
             ("JIST", "temporal-any"),
             ("JIST", "frame-argmax"),
+            ("JIST", "adaptseq-v2"),
             ("MixVPR", "last-frame"),
+            ("SALAD", "last-frame"),
         )
         for stage in ("retrieval", "verified")
     }
@@ -365,7 +386,9 @@ def plot_metrics(
             "D",
             "-.",
         ),
+        ("JIST", "adaptseq-v2", "JIST (AdaptSeq-V2)", "#ec4899", "P", "-."),
         ("MixVPR", "last-frame", "MixVPR (last frame)", "#dc2626", "s", "-"),
+        ("SALAD", "last-frame", "SALAD (last frame)", "#ea580c", "v", ":"),
     )
     precision_values = [100.0 * float(row["precision"]) for row in rows]
     precision_ceiling = 5.0 * math.ceil(max(precision_values) * 1.1 / 5.0)
@@ -416,7 +439,7 @@ def plot_metrics(
         "GRACO ground runs 01-06: fixed trajectory-derived GT loop queries\n"
         f"n_skip={args.n_skip}, GT={args.positive_distance:g} m/{args.positive_yaw_degrees:g} deg yaw, "
         f"temporal exclusion={args.min_time_separation:g} s, "
-        f"thresholds={args.jist_threshold:g}/{args.mixvpr_threshold:g}"
+        f"thresholds={args.jist_threshold:g}/{args.mixvpr_threshold:g}/{args.salad_threshold:g}"
     )
     fig.text(
         0.5,
