@@ -26,7 +26,8 @@ images without a GT pose within --pose-max-dt. The detections are then scored by
 jist_mixvpr_recall_example --external-detections-csv, so GT extraction, pose
 lookup, correctness and recall assignment are identical to the JIST, MixVPR and
 SALAD curves. The PR rows use n_seq=0 because CaseVPR is evaluated per retained
-image, like the framewise MixVPR reference.
+image, like the framewise MixVPR reference (see --n-seq below for windows matched
+to the grouped methods).
 
 Run in the pixi casevpr environment:
 
@@ -40,8 +41,25 @@ It needs neither PyTorch nor the CaseVPR checkout:
 
     pixi run python python/eval_casevpr_seq2frame.py --implementation tensorrt
 
-Both implementations write method CaseVPR, so --merge-into replaces the CaseVPR
-rows with whichever ran last.
+--n-seq N (tensorrt only) spreads CaseNet's 5-frame window over the last N
+retained images with the JIST frame offsets of jist_mixvpr_recall_example, so
+CaseVPR sees the same time span as the grouped methods at n_seq = N. Every
+retained image is still a query. The rows are written at n_seq = N, where the
+plotter draws them in place of the n_seq = 0 curve:
+
+    for n in 5 10 15 30; do
+      pixi run python python/eval_casevpr_seq2frame.py --implementation tensorrt --n-seq $n \
+        --merge-into output/jist_mixvpr_pr/pr_sweep_results.csv
+    done
+
+--group-queries (with --n-seq N) also matches the grouped methods' decision rate:
+only the last image of each non-overlapping group of N retained images is a
+query, one decision per group. Those rows use evaluation mode seq2frame-group,
+so they sit next to the every-image seq2frame rows at the same n_seq.
+
+Both implementations write method CaseVPR and mode seq2frame, so --merge-into
+replaces the CaseVPR rows of the run's mode at the run's n_seq with whichever
+ran last.
 """
 
 from __future__ import annotations
@@ -133,6 +151,19 @@ def parse_args() -> argparse.Namespace:
         default="python",
         help="python: the official CaseVPR code; tensorrt: the C++ port (casevpr_seq2frame_example)",
     )
+    parser.add_argument(
+        "--n-seq",
+        type=int,
+        default=0,
+        help="tensorrt: spread the CaseNet window over this many retained images and write the rows at this "
+        "n_seq; 0 = CaseVPR's own window of consecutive images (rows at n_seq=0)",
+    )
+    parser.add_argument(
+        "--group-queries",
+        action="store_true",
+        help="with --n-seq: query only the last image of each non-overlapping group of n_seq images "
+        "(evaluation mode seq2frame-group)",
+    )
     parser.add_argument("--casevpr-root", type=Path, default=Path("thirdparty/CaseVPR"))
     parser.add_argument("--checkpoint", type=Path, default=Path("onnx_model/casevpr_322.pth"))
     parser.add_argument("--model", default="hvpr_casevpr_322", help="CaseVPR hvpr_encoders entry")
@@ -190,6 +221,10 @@ def parse_args() -> argparse.Namespace:
         parser.error("--datasets must be unique")
     if args.implementation == "tensorrt" and args.recompute_reference:
         parser.error("--recompute-reference only applies to --implementation python")
+    if args.n_seq != 0 and (args.implementation != "tensorrt" or args.n_seq < 5):
+        parser.error("--n-seq needs --implementation tensorrt and must be 0 or at least 5 (the CaseNet window)")
+    if args.group_queries and args.n_seq == 0:
+        parser.error("--group-queries needs --n-seq")
     if args.output_dir is None:
         suffix = "_trt" if args.implementation == "tensorrt" else ""
         args.output_dir = Path(f"output/casevpr_seq2frame{suffix}")
@@ -697,17 +732,30 @@ def run_tensorrt_detection(args: argparse.Namespace, detections_path: Path, outp
         str(output_dir / "descriptors"),
         "--output",
         str(detections_path),
+        "--n-seq",
+        str(args.n_seq),
     ]
     if args.skip_unposed_images:
         command.append("--skip-unposed-images")
+    if args.group_queries:
+        command.append("--group-queries")
     process = subprocess.run(command, cwd=PROJECT_ROOT, check=False)
     if process.returncode != 0:
         raise RuntimeError(f"{executable.name} failed with exit code {process.returncode}")
 
 
+def file_suffix(args: argparse.Namespace) -> str:
+    suffix = f"_nseq{args.n_seq}" if args.n_seq else ""
+    return suffix + ("_group" if args.group_queries else "")
+
+
+def evaluation_mode(args: argparse.Namespace) -> str:
+    return "seq2frame-group" if args.group_queries else "seq2frame"
+
+
 def score_detections(args: argparse.Namespace, detections_path: Path, output_dir: Path) -> Path:
-    pr_path = output_dir / "pr_casevpr_seq2frame.csv"
-    log_path = output_dir / "pr_casevpr_seq2frame.log"
+    pr_path = output_dir / f"pr_casevpr_seq2frame{file_suffix(args)}.csv"
+    log_path = output_dir / f"pr_casevpr_seq2frame{file_suffix(args)}.log"
     command = [
         str(project_path(args.executable)),
         "--dataset-root",
@@ -716,8 +764,9 @@ def score_detections(args: argparse.Namespace, detections_path: Path, output_dir
         *args.datasets,
         "--n-skip",
         str(args.n_skip),
+        # Only written to the PR rows; scoring is per detection.
         "--n-seq",
-        "0",
+        str(args.n_seq),
         "--positive-distance",
         str(args.positive_distance),
         "--positive-yaw-degrees",
@@ -737,7 +786,7 @@ def score_detections(args: argparse.Namespace, detections_path: Path, output_dir
         "--external-method",
         "CaseVPR",
         "--external-evaluation-mode",
-        "seq2frame",
+        evaluation_mode(args),
         "--pr-curve-csv",
         str(pr_path),
         "--gt-loops-csv",
@@ -751,7 +800,7 @@ def score_detections(args: argparse.Namespace, detections_path: Path, output_dir
     return pr_path
 
 
-def merge(pr_path: Path, consolidated: Path, ground_truth: Path) -> None:
+def merge(pr_path: Path, consolidated: Path, ground_truth: Path, n_seq: int, mode: str) -> None:
     # The consolidated sweep keeps the GT loops it was scored against next to
     # it; equal denominators alone would not prove the same GT set.
     sweep_ground_truth = consolidated.parent / "ground_truth_loops.csv"
@@ -765,7 +814,11 @@ def merge(pr_path: Path, consolidated: Path, ground_truth: Path) -> None:
     with consolidated.open(newline="", encoding="utf-8") as source:
         reader = csv.DictReader(source)
         fieldnames = reader.fieldnames
-        rows = [row for row in reader if row["method"] != "CaseVPR"]
+        rows = [
+            row
+            for row in reader
+            if (row["method"], int(row["n_seq"]), row["evaluation_mode"]) != ("CaseVPR", n_seq, mode)
+        ]
     if fieldnames != list(new_rows[0]):
         raise RuntimeError(
             f"{consolidated} has columns {fieldnames}, which differ from the CaseVPR rows; "
@@ -792,13 +845,13 @@ def merge(pr_path: Path, consolidated: Path, ground_truth: Path) -> None:
         writer.writeheader()
         writer.writerows(rows)
     os.replace(temporary, consolidated)
-    print(f"Merged {len(new_rows)} CaseVPR rows into {consolidated}", flush=True)
+    print(f"Merged {len(new_rows)} CaseVPR {mode} rows (n_seq={n_seq}) into {consolidated}", flush=True)
 
 
-def summarize(pr_path: Path) -> None:
+def summarize(pr_path: Path, n_seq: int, mode: str) -> None:
     with pr_path.open(newline="", encoding="utf-8") as source:
         rows = list(csv.DictReader(source))
-    print("\nCaseVPR seq2frame summary")
+    print(f"\nCaseVPR {mode} summary (n_seq={n_seq})")
     for scope in ("all", "intra", "inter"):
         scoped = [row for row in rows if row["evaluation_scope"] == scope]
         f1 = [float(row["f1"]) for row in scoped if math.isfinite(float(row["f1"]))]
@@ -820,7 +873,7 @@ def main() -> None:
     args.dataset_root = args.dataset_root.resolve()
     output_dir = project_path(args.output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
-    detections_path = output_dir / "casevpr_detections.csv"
+    detections_path = output_dir / f"casevpr_detections{file_suffix(args)}.csv"
     if not project_path(args.executable).is_file():
         raise SystemExit(f"Benchmark executable not found: {project_path(args.executable)}")
 
@@ -832,12 +885,12 @@ def main() -> None:
     else:
         run_detection(args, detections_path)
     pr_path = score_detections(args, detections_path, output_dir)
-    summarize(pr_path)
+    summarize(pr_path, args.n_seq, evaluation_mode(args))
     if args.merge_into:
         consolidated = project_path(args.merge_into)
         backup = consolidated.with_suffix(consolidated.suffix + ".bak")
         shutil.copyfile(consolidated, backup)
-        merge(pr_path, consolidated, output_dir / "ground_truth_loops.csv")
+        merge(pr_path, consolidated, output_dir / "ground_truth_loops.csv", args.n_seq, evaluation_mode(args))
 
 
 if __name__ == "__main__":

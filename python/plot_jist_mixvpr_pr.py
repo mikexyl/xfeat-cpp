@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import itertools
 import math
 import os
 import shutil
@@ -19,15 +20,19 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # Per-image curves stored under n_seq = 0 and drawn in every panel. MixVPR comes
 # from this script's own --n-seq 0 sweep. CaseVPR (its official Python
 # sequence-to-frame pipeline) is merged in by python/eval_casevpr_seq2frame.py
-# and has no geometric verification stage.
+# and has no geometric verification stage. CaseVPR rows at a panel's n_seq
+# (eval_casevpr_seq2frame.py --n-seq, the window spread over n_seq images)
+# replace the n_seq = 0 curve in that panel. seq2frame-group rows (--group-queries,
+# one query per group) exist only at n_seq > 0 and are drawn where present.
 REFERENCE_VARIANTS = (
     ("MixVPR", "every-frame", "MixVPR (reference)", "#111827", "--"),
     ("CaseVPR", "seq2frame", "CaseVPR (seq2frame)", "#d97706", "-."),
+    ("CaseVPR", "seq2frame-group", "CaseVPR (per group)", "#92400e", ":"),
 )
 SWEPT_REFERENCE = ("MixVPR", "every-frame")
-EXTERNAL_REFERENCES = {("CaseVPR", "seq2frame")}
+EXTERNAL_REFERENCES = {("CaseVPR", "seq2frame"), ("CaseVPR", "seq2frame-group")}
 # Grouped (n_seq > 0) variants that older cached CSVs may not contain.
-OPTIONAL_VARIANTS = {("JIST", "adaptseq-v2")}
+OPTIONAL_VARIANTS = {("JIST", "adaptseq-v2")} | EXTERNAL_REFERENCES
 
 
 def parse_args() -> argparse.Namespace:
@@ -397,21 +402,36 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
         {int(row["n_seq"]) for row in plot_rows if int(row["n_seq"]) > 0}
     )
     panel_sizes = [n_seq for n_seq in group_sizes if n_seq in (5, 10, 15)] or group_sizes or [0]
-    reference_curves = []
-    for method, mode, label, color, linestyle in REFERENCE_VARIANTS:
-        curve = sorted(
+
+    def sorted_curve(n_seq: int, method: str, mode: str) -> list[dict[str, str]]:
+        return sorted(
             (
                 row
                 for row in plot_rows
-                if int(row["n_seq"]) == 0
+                if int(row["n_seq"]) == n_seq
                 and row["method"] == method
                 and row["evaluation_mode"] == mode
             ),
             key=lambda row: float(row["threshold"]),
             reverse=True,
         )
-        if curve:
-            reference_curves.append((curve, label, color, linestyle))
+
+    reference_curves = []
+    for method, mode, label, color, linestyle in REFERENCE_VARIANTS:
+        per_image = sorted_curve(0, method, mode)
+        matched = {
+            n_seq: sorted_curve(n_seq, method, mode) for n_seq in panel_sizes if n_seq > 0
+        }
+        matched = {n_seq: curve for n_seq, curve in matched.items() if curve}
+        if matched and per_image and len(matched) != len(panel_sizes):
+            print(
+                f"Warning: {label} has window-matched rows for n_seq={sorted(matched)} only; "
+                "the other panels show its n_seq=0 curve",
+                file=sys.stderr,
+            )
+        per_panel = {n_seq: matched.get(n_seq, per_image) for n_seq in panel_sizes}
+        if any(per_panel.values()):
+            reference_curves.append((per_panel, label, color, linestyle))
     unknown_references = {
         (row["method"], row["evaluation_mode"])
         for row in plot_rows
@@ -441,6 +461,8 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
                 key=lambda row: float(row["threshold"]),
                 reverse=True,
             )
+            if not curve:
+                continue  # an optional variant this CSV lacks
             points = [
                 (100.0 * float(row["recall"]), 100.0 * float(row["precision"]))
                 for row in curve
@@ -455,7 +477,10 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
                 linewidth=1.3,
                 label=label,
             )
-        for reference_curve, label, color, linestyle in reference_curves:
+        for per_panel, label, color, linestyle in reference_curves:
+            reference_curve = per_panel[n_seq]
+            if not reference_curve:
+                continue
             reference_points = [
                 (100.0 * float(row["recall"]), 100.0 * float(row["precision"]))
                 for row in reference_curve
@@ -486,8 +511,10 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
         for spine in axis.spines.values():
             spine.set_linewidth(0.7)
 
-    handles, labels = axes.flat[0].get_legend_handles_labels()
-    legend_items = dict(zip(labels, handles, strict=True))
+    legend_items = {}
+    for axis in axes.flat:
+        for handle, label in zip(*axis.get_legend_handles_labels(), strict=True):
+            legend_items.setdefault(label, handle)
     first_row_labels = tuple(
         label
         for label in ("JIST", "MixVPR", "SALAD", "Ours", "AdaptSeq-V2")
@@ -495,12 +522,22 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
     )
     # Five entries only fit the 3.5 in figure with shorter handles.
     compact_first_row = len(first_row_labels) > 4
+    # Two reference entries fit one row; with more, each method gets its own row.
+    if len(reference_labels) <= 2:
+        reference_rows = [reference_labels] if reference_labels else []
+    else:
+        reference_rows = [
+            list(labels)
+            for _, labels in itertools.groupby(reference_labels, key=lambda label: label.split()[0])
+        ]
+    legend_row_height = 0.050
+    extra_rows = max(len(reference_rows) - 1, 0)
     if first_row_labels:
         fig.legend(
             [legend_items[label] for label in first_row_labels],
             first_row_labels,
             loc="lower center",
-            bbox_to_anchor=(0.5, 0.080),
+            bbox_to_anchor=(0.5, 0.080 + legend_row_height * extra_rows),
             ncol=len(first_row_labels),
             frameon=False,
             handlelength=1.4 if compact_first_row else 2.2,
@@ -508,13 +545,13 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
             columnspacing=0.5 if compact_first_row else 0.65,
             fontsize=8,
         )
-    if reference_labels:
+    for row_index, row_labels in enumerate(reference_rows):
         fig.legend(
-            [legend_items[label] for label in reference_labels],
-            reference_labels,
+            [legend_items[label] for label in row_labels],
+            row_labels,
             loc="lower center",
-            bbox_to_anchor=(0.5, 0.030),
-            ncol=len(reference_labels),
+            bbox_to_anchor=(0.5, 0.030 + legend_row_height * (len(reference_rows) - 1 - row_index)),
+            ncol=len(row_labels),
             frameon=False,
             handlelength=2.2,
             handletextpad=0.5,
