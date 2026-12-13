@@ -15,7 +15,10 @@ find_package(faiss REQUIRED)
 
 set(VPI_AVAILABLE @VPI_AVAILABLE@)
 if(VPI_AVAILABLE)
-    find_package(vpi 4.1 REQUIRED CONFIG HINTS /opt/nvidia/vpi4)
+    # Ask for the VPI major/minor xfeat-cpp was built against (4.1 on x86 and
+    # JetPack 7, 3.2 on JetPack 6).
+    find_package(vpi @vpi_VERSION_MAJOR@.@vpi_VERSION_MINOR@ REQUIRED CONFIG
+                 HINTS /opt/nvidia/vpi@vpi_VERSION_MAJOR@)
 endif()
 
 # TensorRT remains optional for non-TensorRT builds. When xfeat-cpp was built

@@ -24,6 +24,11 @@ find_package(OpenMP REQUIRED)
 # NVIDIA VPI is optional. Its standard Debian installation exports the vpi
 # target below /opt/nvidia/vpi4.
 find_package(vpi 4.1 QUIET CONFIG HINTS /opt/nvidia/vpi4)
+# JetPack 6 (L4T R36) ships VPI 3.2 only; its stereo API covers what the
+# backend uses.
+if(NOT vpi_FOUND)
+    find_package(vpi 3.2 QUIET CONFIG HINTS /opt/nvidia/vpi3)
+endif()
 if(vpi_FOUND)
     message(STATUS "Found NVIDIA VPI ${vpi_VERSION} - enabling CUDA stereo")
     set(VPI_AVAILABLE TRUE)
