@@ -9,9 +9,19 @@
 // --n-seq N spreads CaseNet's seq_length-frame window over the last N retained
 // images with jist_mixvpr_recall_example's frame offsets, so that CaseVPR sees
 // the same time span as the grouped methods at n_seq = N. Every frame is still
-// a query; see WindowedSeq2Frame for the search. --group-queries also matches
-// their decision rate: only the last frame of each non-overlapping group of N
-// retained images (the groups jist_mixvpr_recall_example forms) is searched.
+// a query; see WindowedSeq2Frame for the search.
+//
+// --group-queries runs CaseVPR the way the grouped methods run: CaseNet runs once
+// per non-overlapping group of N retained images, on the seq_length images at the
+// same offsets inside the group, and each group is one query; see encodeGroups().
+// With --network jist the same per-group back-end runs on JIST's sequence and
+// frame descriptors instead of CaseNet's.
+//
+// --report-pair path-best (with --n-seq) changes only the reported frame pair:
+// the AdaptSeq-V2 path pairs every query frame of the window with a database
+// frame, and CaseVPR reports the pair at the query's last frame. path-best
+// reports the pair on the path with the smallest cosine distance instead, so
+// that both ends can move. Candidates, the winning path and its score are unchanged.
 
 #include <algorithm>
 #include <boost/program_options.hpp>
@@ -34,10 +44,12 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include "xfeat-cpp/place_recognition/casevpr_backend.h"
 #include "xfeat-cpp/place_recognition/casevpr_trt.h"
+#include "xfeat-cpp/place_recognition/jist_trt.h"
 
 namespace fs = std::filesystem;
 namespace po = boost::program_options;
@@ -66,6 +78,10 @@ struct Detection {
   fs::path second_image;
   float tf_value = 0.0f;
   double score = 0.0;
+  // --all-candidates only.
+  fs::path retrieved_image;
+  double sequence_similarity = 0.0;
+  bool best = true;
 };
 
 double secondsSince(std::chrono::steady_clock::time_point start) {
@@ -426,6 +442,81 @@ DatasetDescriptors encodeWindows(xfeat::CaseVprTRT& model,
   return descriptors;
 }
 
+// --group-queries: one network run (CaseNet's backbone and encoder, or JIST) per
+// non-overlapping group of n_seq retained frames, on the frames at the window
+// offsets inside the group, as JistTRT runs once per group on the same frames in
+// jist_mixvpr_recall_example. Groups are that benchmark's: frames
+// [k * n_seq, (k + 1) * n_seq) of each traversal; a trailing partial group is
+// dropped. No other frame is read.
+//
+// The result is the back-end's database in row space: seq_length rows per group,
+// in time order. Each row is a frame descriptor from its group's run; the group's
+// last row also holds the group's sequence descriptor, so it is the group's query.
+struct GroupedTraversal {
+  DatasetDescriptors rows;
+  std::vector<Frame> frames;  // the frame of each row
+  size_t network_runs = 0;
+};
+
+// Network: CaseVprTRT or JistTRT, whose infer_with_frame_descriptors() returns the
+// sequence descriptor and one frame descriptor per image.
+template <typename Network>
+GroupedTraversal encodeGroups(Network& model,
+                              const std::vector<Frame>& frames,
+                              int n_seq,
+                              const std::vector<int>& offsets) {
+  if (n_seq <= 0 || offsets.empty() || offsets.front() != 0 || offsets.back() != n_seq - 1) {
+    throw std::invalid_argument("encodeGroups needs offsets spanning exactly n_seq frames");
+  }
+  const size_t group_size = static_cast<size_t>(n_seq);
+  const size_t window = offsets.size();
+  const size_t groups = frames.size() / group_size;
+  GroupedTraversal grouped;
+  // Images are decoded in parallel a chunk of groups at a time; the network still
+  // runs once per group.
+  constexpr size_t kChunkGroups = 64;
+  std::vector<cv::Mat> images;
+  const auto start = std::chrono::steady_clock::now();
+  for (size_t chunk = 0; chunk < groups; chunk += kChunkGroups) {
+    const size_t chunk_end = std::min(groups, chunk + kChunkGroups);
+    images.assign((chunk_end - chunk) * window, cv::Mat());
+    const auto frame_of = [&](size_t i) -> const Frame& {
+      return frames[(chunk + i / window) * group_size + static_cast<size_t>(offsets[i % window])];
+    };
+    cv::parallel_for_(cv::Range(0, static_cast<int>(images.size())), [&](const cv::Range& range) {
+      for (int i = range.start; i < range.end; ++i)
+        images[i] = cv::imread(frame_of(i).image.string(), cv::IMREAD_COLOR);
+    });
+    for (size_t g = chunk; g < chunk_end; ++g) {
+      const size_t first = (g - chunk) * window;
+      std::vector<cv::Mat> group_images(images.begin() + first, images.begin() + first + window);
+      for (size_t k = 0; k < window; ++k) {
+        if (group_images[k].empty())
+          throw std::runtime_error("Failed to read image: " + frame_of(first + k).image.string());
+        grouped.frames.push_back(frame_of(first + k));
+      }
+      const auto result = model.infer_with_frame_descriptors(group_images);
+      ++grouped.network_runs;
+      if (result.frame_descriptors.rows != static_cast<int>(window) || result.sequence_descriptor.rows != 1) {
+        throw std::runtime_error("The network returned the wrong number of descriptors");
+      }
+      for (int k = 0; k < result.frame_descriptors.rows; ++k) {
+        grouped.rows.frame.push_back(result.frame_descriptors.row(k).clone());
+        grouped.rows.sequence.push_back(k + 1 == result.frame_descriptors.rows ? result.sequence_descriptor.clone()
+                                                                               : cv::Mat());
+      }
+    }
+  }
+  std::printf("    %zu groups of %d frames: %zu network runs on %zu images (%.1f groups/s)\n",
+              groups,
+              n_seq,
+              grouped.network_runs,
+              grouped.frames.size(),
+              groups / std::max(secondsSince(start), 1e-9));
+  std::fflush(stdout);
+  return grouped;
+}
+
 // ---------------------------------------------------------------------------
 // Sequence-to-frame search for windows spread over n_seq frames (--n-seq).
 //
@@ -443,10 +534,10 @@ DatasetDescriptors encodeWindows(xfeat::CaseVprTRT& model,
 // 3. report the path with the lowest summed distance (tf_value), matched to its
 //    row in the last column, q itself.
 //
-// With group queries only q = k * n_seq + n_seq - 1 is searched, the last frame of
-// the k-th non-overlapping group of n_seq frames, so each group gets one decision.
-// Queries are independent, so these matches are the every-frame matches at those
-// frames. The database is unchanged: every frame, as in CaseVPR.
+// --group-queries runs this search in encodeGroups()' row space with consecutive
+// offsets: each group's last row is a query whose columns are its group's rows, a
+// retrieved group's start block is its seq_length rows, and the neighbourhood is
+// upstream's matching_kk rows, since rows and columns are subsampled alike.
 //
 // The databases and their limits are CaseVprBackend's. With consecutive windows
 // (n_seq = seq_length) this is CaseVprBackend's search, except that upstream
@@ -454,16 +545,41 @@ DatasetDescriptors encodeWindows(xfeat::CaseVprTRT& model,
 // queries of a two-traversal search.
 // ---------------------------------------------------------------------------
 
+// One AdaptSeq-V2 candidate of a query: each of the matching_k retrieved
+// sequences gives one; seq2frame reports the best (lowest tf_value) only.
 struct WindowMatch {
   size_t query_index = 0;
   size_t reference_index = 0;
   float tf_value = 0.0f;
+  size_t retrieved_index = 0;        // last row of the retrieved database sequence
+  double sequence_similarity = 0.0;  // cosine similarity of the two sequence descriptors
+  bool best = false;
+  // The AdaptSeq-V2 path, oldest query frame first: the database row, query row and
+  // cosine distance of each cell. reference_index and query_index are its last cell.
+  std::vector<int> path_rows;
+  std::vector<int> path_columns;
+  std::vector<float> path_distances;
 };
+
+// The frame pair a match reports, as (database row, query row). CaseVPR reports
+// the path's last cell; with path_best, the cell with the smallest distance among
+// those `accept` allows (the last cell is always allowed, as the search returned it).
+template <typename Accept>
+std::pair<size_t, size_t> reportedPair(const WindowMatch& match, bool path_best, const Accept& accept) {
+  if (!path_best) return {match.reference_index, match.query_index};
+  size_t best = match.path_rows.size() - 1;
+  for (size_t c = 0; c + 1 < match.path_rows.size(); ++c) {
+    if (match.path_distances[c] < match.path_distances[best] && accept(match.path_rows[c], match.path_columns[c])) {
+      best = c;
+    }
+  }
+  return {static_cast<size_t>(match.path_rows[best]), static_cast<size_t>(match.path_columns[best])};
+}
 
 class WindowedSeq2Frame {
  public:
-  WindowedSeq2Frame(const xfeat::CaseVprBackend::Params& params, std::vector<int> offsets, bool group_queries)
-      : params_(params), offsets_(std::move(offsets)), group_queries_(group_queries) {
+  WindowedSeq2Frame(const xfeat::CaseVprBackend::Params& params, std::vector<int> offsets)
+      : params_(params), offsets_(std::move(offsets)) {
     if (offsets_.empty() || static_cast<int>(offsets_.size()) != params_.ds || params_.ds != params_.seq_length) {
       throw std::invalid_argument("--n-seq needs ds == seq_length == the number of window frames");
     }
@@ -485,8 +601,8 @@ class WindowedSeq2Frame {
     const int sequence_count = static_cast<int>(database.sequence_rows.size());
     if (rows <= minimumRows() || sequence_count < params_.matching_k) return {};
     const std::vector<float> query_norms = normsOf(query.frame);
-    return searchAll(query.frame.size(), [&](int q) -> std::optional<WindowMatch> {
-      if (query.sequence[q].empty() || !isQuery(q)) return std::nullopt;
+    return searchAll(query.frame.size(), [&](int q) -> std::vector<WindowMatch> {
+      if (query.sequence[q].empty()) return {};
       return search(database, query, query_norms, q, sequence_count, rows);
     });
   }
@@ -501,23 +617,25 @@ class WindowedSeq2Frame {
     }
     const Database database(traversal);
     const int ds = params_.ds;
-    return searchAll(traversal.frame.size(), [&](int q) -> std::optional<WindowMatch> {
-      if (traversal.sequence[q].empty() || !isQuery(q)) return std::nullopt;
+    return searchAll(traversal.frame.size(), [&](int q) -> std::vector<WindowMatch> {
+      if (traversal.sequence[q].empty()) return {};
       const int row_count = q - ds + 1;
-      if (row_count < 3 * ds) return std::nullopt;  // min_search_range + nosearch_range
+      if (row_count < 3 * ds) return {};  // min_search_range + nosearch_range
       int eligible_rows = static_cast<int>(std::upper_bound(timestamps.begin(),
                                                             timestamps.begin() + row_count,
                                                             timestamps[q] - params_.min_time_separation) -
                                            timestamps.begin());
       eligible_rows = std::min({eligible_rows, row_count - ds, q + 1 - span_});
-      // CaseVPR's exclusion of the latest 3 * ds sequences.
+      // CaseVPR's exclusion of the latest 3 * ds sequences, which end in the latest
+      // 3 * ds rows when every row has one; stated in rows so that it also holds
+      // for one sequence per group.
       const std::vector<int>& sequence_rows = database.sequence_rows;
-      const int official_limit =
-          static_cast<int>(std::upper_bound(sequence_rows.begin(), sequence_rows.end(), q) - sequence_rows.begin()) -
-          3 * ds;
       int sequence_count = 0;
-      while (sequence_count < official_limit && sequence_rows[sequence_count] < eligible_rows) ++sequence_count;
-      if (eligible_rows <= minimumRows() || sequence_count < params_.matching_k) return std::nullopt;
+      while (sequence_count < static_cast<int>(sequence_rows.size()) && sequence_rows[sequence_count] <= q - 3 * ds &&
+             sequence_rows[sequence_count] < eligible_rows) {
+        ++sequence_count;
+      }
+      if (eligible_rows <= minimumRows() || sequence_count < params_.matching_k) return {};
       return search(database, traversal, database.norms, q, sequence_count, eligible_rows);
     });
   }
@@ -539,11 +657,7 @@ class WindowedSeq2Frame {
 
   xfeat::CaseVprBackend::Params params_;
   std::vector<int> offsets_;
-  bool group_queries_ = false;
   int span_ = 0;
-
-  // span_ is n_seq: the window of q covers group (q + 1) / n_seq - 1 exactly.
-  bool isQuery(int q) const { return !group_queries_ || (q + 1) % span_ == 0; }
 
   // Same minimum database size as CaseVprBackend (seqBackEnd.isDready()).
   int minimumRows() const { return params_.stp_gap * params_.matching_k + 2 * params_.ds + 14; }
@@ -558,7 +672,7 @@ class WindowedSeq2Frame {
   // Queries are independent, so they run in parallel; matches come out in query order.
   template <typename SearchFrame>
   static std::vector<WindowMatch> searchAll(size_t frames, const SearchFrame& search_frame) {
-    std::vector<std::optional<WindowMatch>> results(frames);
+    std::vector<std::vector<WindowMatch>> results(frames);
     std::exception_ptr failure;
     std::mutex failure_mutex;
     cv::parallel_for_(cv::Range(0, static_cast<int>(frames)), [&](const cv::Range& range) {
@@ -571,18 +685,16 @@ class WindowedSeq2Frame {
     });
     if (failure) std::rethrow_exception(failure);
     std::vector<WindowMatch> matches;
-    for (const auto& result : results) {
-      if (result) matches.push_back(*result);
-    }
+    for (const auto& result : results) matches.insert(matches.end(), result.begin(), result.end());
     return matches;
   }
 
-  std::optional<WindowMatch> search(const Database& database,
-                                    const DatasetDescriptors& query,
-                                    const std::vector<float>& query_norms,
-                                    int q,
-                                    int sequence_count,
-                                    int search_limit) const {
+  std::vector<WindowMatch> search(const Database& database,
+                                  const DatasetDescriptors& query,
+                                  const std::vector<float>& query_norms,
+                                  int q,
+                                  int sequence_count,
+                                  int search_limit) const {
     const int ds = params_.ds;
     std::vector<int> columns(static_cast<size_t>(ds));  // query frames of q's window, oldest first
     for (int c = 0; c < ds; ++c) columns[c] = q + 1 - span_ + offsets_[c];
@@ -623,7 +735,9 @@ class WindowedSeq2Frame {
 
     // 2. AdaptSeq-V2 from every retrieved sequence; the cheapest path wins.
     float best_score = std::numeric_limits<float>::infinity();
-    std::vector<int> best_path;
+    std::vector<WindowMatch> candidates;
+    size_t best_candidate = 0;
+    const double query_sequence_norm = cv::norm(query_sequence);
     for (const int sequence : order) {
       const int end_row = database.sequence_rows[sequence];
       const int block_start = end_row + 1 - span_;
@@ -662,27 +776,45 @@ class WindowedSeq2Frame {
         path[j + 1] = argmin_rows(path[j], std::min(path[j] + reach, search_limit), j + 1);
         score += distance(path[j + 1], j + 1);
       }
+      const cv::Mat& retrieved = database.sequences[end_row];
+      WindowMatch candidate;
+      candidate.query_index = static_cast<size_t>(q);
+      candidate.reference_index = static_cast<size_t>(path.back());
+      candidate.tf_value = score;
+      candidate.retrieved_index = static_cast<size_t>(end_row);
+      candidate.sequence_similarity = retrieved.dot(query_sequence) / (cv::norm(retrieved) * query_sequence_norm);
+      candidate.path_rows = path;
+      candidate.path_columns = columns;
+      for (int c = 0; c < ds; ++c) candidate.path_distances.push_back(distance(path[c], c));
+      candidates.push_back(std::move(candidate));
       if (score < best_score) {
         best_score = score;
-        best_path = std::move(path);
+        best_candidate = candidates.size() - 1;
       }
     }
-    if (best_path.empty()) return std::nullopt;
-    return WindowMatch{static_cast<size_t>(q), static_cast<size_t>(best_path.back()), best_score};
+    if (candidates.empty() || !std::isfinite(best_score)) return {};
+    candidates[best_candidate].best = true;
+    return candidates;
   }
 };
 
-void writeDetections(const fs::path& path, const std::vector<Detection>& detections) {
+void writeDetections(const fs::path& path, const std::vector<Detection>& detections, bool all_candidates) {
   if (path.has_parent_path()) fs::create_directories(path.parent_path());
   std::ofstream output(path);
   if (!output) throw std::runtime_error("Failed to write detections: " + path.string());
-  output << "database,first_dataset,second_dataset,first_image,second_image,tf_value,score\n";
+  output << "database,first_dataset,second_dataset,first_image,second_image,tf_value,score"
+         << (all_candidates ? ",retrieved_image,sequence_similarity,best\n" : "\n");
   char numbers[64];
   for (const Detection& detection : detections) {
     // The Python driver's f"{value:.9g}" formatting.
     std::snprintf(numbers, sizeof(numbers), "%.9g,%.9g", static_cast<double>(detection.tf_value), detection.score);
     output << detection.database << ',' << detection.first_dataset << ',' << detection.second_dataset << ','
-           << detection.first_image.string() << ',' << detection.second_image.string() << ',' << numbers << '\n';
+           << detection.first_image.string() << ',' << detection.second_image.string() << ',' << numbers;
+    if (all_candidates) {
+      std::snprintf(numbers, sizeof(numbers), "%.9g", detection.sequence_similarity);
+      output << ',' << detection.retrieved_image.string() << ',' << numbers << ',' << (detection.best ? 1 : 0);
+    }
+    output << '\n';
   }
 }
 
@@ -699,6 +831,9 @@ int main(int argc, char** argv) {
     int n_seq = 0;
     fs::path backbone_engine = "onnx_model/trt/casevpr_322_backbone_fp16.engine";
     fs::path encoder_engine = "onnx_model/trt/casevpr_322_encoder_fp32.engine";
+    std::string network = "casevpr";
+    std::string report_pair = "last";
+    fs::path jist_engine = "onnx_model/trt/JIST_r18_512_seqgem_frames_fp16.engine";
     fs::path cache_dir;
     fs::path output = "output/casevpr_seq2frame_trt/casevpr_detections.csv";
     xfeat::CaseVprBackend::Params backend_params;
@@ -721,12 +856,22 @@ int main(int argc, char** argv) {
        "spread the CaseNet window over this many retained images (jist_mixvpr_recall_example's frame offsets); "
        "0 = CaseVPR's own consecutive window and streaming back-end")
       ("group-queries", po::bool_switch(),
-       "with --n-seq: search only the last frame of each non-overlapping group of n_seq retained images, one "
-       "decision per group as for the grouped methods; default: every frame")
+       "with --n-seq: run CaseNet once per non-overlapping group of n_seq retained images, on the window frames "
+       "inside it, and query once per group, as the grouped methods do; default: a window at every frame")
       ("min-time-separation", po::value(&backend_params.min_time_separation)
           ->default_value(backend_params.min_time_separation), "intra: seconds between query and reference")
       ("backbone-engine", po::value(&backbone_engine)->default_value(backbone_engine), "CaseVPR backbone engine")
       ("encoder-engine", po::value(&encoder_engine)->default_value(encoder_engine), "CaseVPR encoder engine")
+      ("all-candidates", po::bool_switch(),
+       "with --n-seq: write every retrieved candidate of each query (its AdaptSeq-V2 match, tf_value and "
+       "score), adding retrieved_image, sequence_similarity and best (1 = the one seq2frame reports)")
+      ("report-pair", po::value(&report_pair)->default_value(report_pair),
+       "with --n-seq: last (CaseVPR: the path's cell at the query's last frame) or path-best (the path's cell "
+       "with the smallest cosine distance, so both ends can move)")
+      ("network", po::value(&network)->default_value(network),
+       "casevpr, or jist (needs --group-queries): JIST's descriptors in the same per-group back-end")
+      ("jist-engine", po::value(&jist_engine)->default_value(jist_engine),
+       "--network jist: JIST engine with a frame_descriptors output")
       ("descriptor-cache-dir", po::value(&cache_dir),
        "reuse or store per-dataset descriptors (--n-seq 0) and backbone tokens here")
       ("cache-only", po::bool_switch(),
@@ -749,6 +894,7 @@ int main(int argc, char** argv) {
     const bool skip_unposed_images = arguments["skip-unposed-images"].as<bool>();
     const bool cache_only = arguments["cache-only"].as<bool>();
     const bool group_queries = arguments["group-queries"].as<bool>();
+    const bool all_candidates = arguments["all-candidates"].as<bool>();
     if (n_skip <= 0 || max_frames < 0) throw std::invalid_argument("--n-skip must be positive, --max-frames >= 0");
     for (const std::string& database : databases) {
       if (database != "inter" && database != "intra") throw std::invalid_argument("Unknown database: " + database);
@@ -760,6 +906,14 @@ int main(int argc, char** argv) {
                                   std::to_string(backend_params.seq_length) + ")");
     }
     if (group_queries && !windowed) throw std::invalid_argument("--group-queries needs --n-seq");
+    if (network != "casevpr" && network != "jist") throw std::invalid_argument("Unknown --network: " + network);
+    if (network == "jist" && !group_queries) throw std::invalid_argument("--network jist needs --group-queries");
+    if (all_candidates && !windowed) throw std::invalid_argument("--all-candidates needs --n-seq");
+    if (report_pair != "last" && report_pair != "path-best") {
+      throw std::invalid_argument("Unknown --report-pair: " + report_pair);
+    }
+    if (report_pair != "last" && !windowed) throw std::invalid_argument("--report-pair path-best needs --n-seq");
+    const bool path_best = report_pair == "path-best";
     if (windowed && cache_only) {
       throw std::invalid_argument("--cache-only only applies to --n-seq 0; spread windows always run the encoder");
     }
@@ -776,13 +930,27 @@ int main(int argc, char** argv) {
     if (windowed) {
       std::printf("CaseNet window spread over n_seq=%d retained images, offsets", n_seq);
       for (const int offset : offsets) std::printf(" %d", offset);
-      std::printf(group_queries ? "; one query per group (its last frame)\n" : "; every frame is a query\n");
+      std::printf(group_queries ? "; one CaseNet run and one query per group of n_seq\n"
+                                : "; a window and a query at every frame\n");
     }
 
     // Descriptors of every dataset, from the caches or the engines.
     const std::string tag = modelTag(backbone_engine, encoder_engine);
     const std::string token_tag = "tensorrt " + describeEngine(backbone_engine);
     if (!cache_dir.empty()) fs::create_directories(cache_dir);
+    std::unique_ptr<xfeat::JistTRT> jist;
+    const auto load_jist = [&]() -> xfeat::JistTRT& {
+      if (!jist) {
+        xfeat::JistTRT::Params params;
+        params.model_path = jist_engine.string();
+        jist = std::make_unique<xfeat::JistTRT>(params);
+        if (jist->get_seq_length() != backend_params.seq_length || !jist->has_frame_descriptors()) {
+          throw std::runtime_error("--network jist needs a " + std::to_string(backend_params.seq_length) +
+                                   "-frame JIST engine with frame descriptors");
+        }
+      }
+      return *jist;
+    };
     std::unique_ptr<xfeat::CaseVprTRT> model;
     const auto load_model = [&]() -> xfeat::CaseVprTRT& {
       if (!model) {
@@ -810,9 +978,21 @@ int main(int argc, char** argv) {
       return tokens;
     };
     std::vector<DatasetDescriptors> descriptors(datasets.size());
+    // Frame of each descriptor row: the selected frames, or encodeGroups()' rows.
+    std::vector<std::vector<Frame>> row_frames = frames;
+    size_t network_runs = 0;
     const auto encode_start = std::chrono::steady_clock::now();
     for (size_t d = 0; d < datasets.size(); ++d) {
       const uint64_t hash = selectionHash(frames[d]);
+      if (group_queries) {
+        std::printf("  %s: %s once per group\n", datasets[d].c_str(), network == "jist" ? "JIST" : "CaseNet");
+        GroupedTraversal grouped = network == "jist" ? encodeGroups(load_jist(), frames[d], n_seq, offsets)
+                                                     : encodeGroups(load_model(), frames[d], n_seq, offsets);
+        network_runs += grouped.network_runs;
+        descriptors[d] = std::move(grouped.rows);
+        row_frames[d] = std::move(grouped.frames);
+        continue;
+      }
       if (windowed) {
         const std::vector<cv::Mat> tokens = traversal_tokens(d, hash);
         descriptors[d] = encodeWindows(load_model(), tokens, offsets);
@@ -841,7 +1021,17 @@ int main(int argc, char** argv) {
       if (!cache_dir.empty()) writeCache(cache_path, hash, tag, descriptors[d]);
     }
     model.reset();  // release GPU memory
+    jist.reset();
     std::printf("Descriptors ready (%.0f s)\n", secondsSince(encode_start));
+    if (group_queries) {
+      size_t frame_count = 0;
+      for (const auto& traversal : frames) frame_count += traversal.size();
+      std::printf("%s runs: %zu for %zu retained frames (one per %d)\n",
+                  network == "jist" ? "JIST" : "CaseNet",
+                  network_runs,
+                  frame_count,
+                  n_seq);
+    }
 
     std::vector<Detection> detections;
     const auto match_start = std::chrono::steady_clock::now();
@@ -850,25 +1040,35 @@ int main(int argc, char** argv) {
       return std::find(databases.begin(), databases.end(), database) != databases.end();
     };
     if (windowed) {
-      const WindowedSeq2Frame matcher(backend_params, offsets, group_queries);
+      // Group queries search encodeGroups()' rows, whose windows are consecutive rows.
+      const WindowedSeq2Frame matcher(backend_params,
+                                      group_queries ? windowOffsets(backend_params.ds, backend_params.ds) : offsets);
       if (has("inter")) {
         for (size_t r = 0; r < datasets.size(); ++r) {
           for (size_t q = r + 1; q < datasets.size(); ++q) {
             const auto start = std::chrono::steady_clock::now();
             const std::vector<WindowMatch> matches = matcher.searchReference(descriptors[r], descriptors[q]);
+            size_t reported = 0;
             for (const WindowMatch& match : matches) {
-              detections.push_back({"inter",
-                                    datasets[r],
-                                    datasets[q],
-                                    frames[r][match.reference_index].image,
-                                    frames[q][match.query_index].image,
-                                    match.tf_value,
-                                    matcher.score(match.tf_value)});
+              reported += match.best;
+              if (!match.best && !all_candidates) continue;
+              const auto [reference_row, query_row] = reportedPair(match, path_best, [](int, int) { return true; });
+              Detection detection{"inter",
+                                  datasets[r],
+                                  datasets[q],
+                                  row_frames[r][reference_row].image,
+                                  row_frames[q][query_row].image,
+                                  match.tf_value,
+                                  matcher.score(match.tf_value)};
+              detection.retrieved_image = row_frames[r][match.retrieved_index].image;
+              detection.sequence_similarity = match.sequence_similarity;
+              detection.best = match.best;
+              detections.push_back(std::move(detection));
             }
             std::printf("[inter] reference %s <- query %s: %zu matches (%.1f s)\n",
                         datasets[r].c_str(),
                         datasets[q].c_str(),
-                        matches.size(),
+                        reported,
                         secondsSince(start));
             std::fflush(stdout);
           }
@@ -878,25 +1078,37 @@ int main(int argc, char** argv) {
         for (size_t d = 0; d < datasets.size(); ++d) {
           const auto start = std::chrono::steady_clock::now();
           std::vector<double> timestamps;
-          for (const Frame& frame : frames[d]) timestamps.push_back(frame.timestamp);
+          for (const Frame& frame : row_frames[d]) timestamps.push_back(frame.timestamp);
           const std::vector<WindowMatch> matches = matcher.searchOnline(descriptors[d], timestamps);
+          size_t reported = 0;
           for (const WindowMatch& match : matches) {
-            const Frame& reference = frames[d][match.reference_index];
-            const Frame& query = frames[d][match.query_index];
+            reported += match.best;
+            if (!match.best && !all_candidates) continue;
+            // A pair before the query's last frame must still respect the exclusion.
+            const auto [reference_row, query_row] = reportedPair(match, path_best, [&](int row, int column) {
+              return row_frames[d][column].timestamp - row_frames[d][row].timestamp >=
+                     backend_params.min_time_separation;
+            });
+            const Frame& reference = row_frames[d][reference_row];
+            const Frame& query = row_frames[d][query_row];
             if (query.timestamp - reference.timestamp < backend_params.min_time_separation) {
               throw std::logic_error("Online CaseVPR search returned a match inside the exclusion window");
             }
-            detections.push_back({"intra",
-                                  datasets[d],
-                                  datasets[d],
-                                  reference.image,
-                                  query.image,
-                                  match.tf_value,
-                                  matcher.score(match.tf_value)});
+            Detection detection{"intra",
+                                datasets[d],
+                                datasets[d],
+                                reference.image,
+                                query.image,
+                                match.tf_value,
+                                matcher.score(match.tf_value)};
+            detection.retrieved_image = row_frames[d][match.retrieved_index].image;
+            detection.sequence_similarity = match.sequence_similarity;
+            detection.best = match.best;
+            detections.push_back(std::move(detection));
           }
           std::printf("[intra] online loop over %s: %zu matches (%.1f s)\n",
                       datasets[d].c_str(),
-                      matches.size(),
+                      reported,
                       secondsSince(start));
           std::fflush(stdout);
         }
@@ -957,7 +1169,7 @@ int main(int argc, char** argv) {
       }
     }
     if (detections.empty()) throw std::runtime_error("CaseVPR produced no detections");
-    writeDetections(output, detections);
+    writeDetections(output, detections, all_candidates);
     std::printf("\nWrote %zu CaseVPR detections to %s (matching %.0f s)\n",
                 detections.size(),
                 output.string().c_str(),

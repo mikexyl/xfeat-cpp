@@ -11,15 +11,18 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <opencv2/calib3d.hpp>
 #include <opencv2/imgcodecs.hpp>
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <unordered_map>
 #include <vector>
 
 #include "xfeat-cpp/lighterglue_trt.h"
+#include "xfeat-cpp/place_recognition/casevpr_trt.h"
 #include "xfeat-cpp/place_recognition/jist_trt.h"
 #include "xfeat-cpp/place_recognition/mixvpr_trt.h"
 #include "xfeat-cpp/place_recognition/salad_trt.h"
@@ -84,6 +87,12 @@ struct Detection {
   bool selected_frame_positive = false;
   const fs::path* first_image = nullptr;
   const fs::path* second_image = nullptr;
+  // Last images of the two retrieved groups (unset for external detections).
+  const fs::path* first_group_image = nullptr;
+  const fs::path* second_group_image = nullptr;
+  // Indices of the two retrieved groups (unset for external detections).
+  size_t first_sequence = std::numeric_limits<size_t>::max();
+  size_t second_sequence = std::numeric_limits<size_t>::max();
 };
 
 enum class EvaluationMode {
@@ -507,8 +516,85 @@ RetrievalResult retrieveMethod(const cv::Mat& descriptors,
           yawDifference(first_sequence.pose, second_sequence.pose) <= positive_yaw_difference;
       detection.first_image = &first_sequence.images.back();
       detection.second_image = &second_sequence.images.back();
+      detection.first_group_image = &first_sequence.images.back();
+      detection.second_group_image = &second_sequence.images.back();
+      detection.first_sequence = static_cast<size_t>(first);
+      detection.second_sequence = static_cast<size_t>(second);
       result.detections.push_back(std::move(detection));
     }
+  }
+  return result;
+}
+
+// Which detections become verification candidates in the PR sweep.
+struct CandidateRule {
+  bool best_match_per_robot = false;
+  // --pr-causal: when each group becomes available, in seconds since its robot's
+  // first image (indexed like the sequences); empty otherwise.
+  std::vector<double> arrival;
+};
+
+// The SLAM loop-closure module's candidate rule (--pr-best-match-per-robot):
+// each group is a query that every robot searches in its own database, and
+// only the best match there becomes a candidate, if it reaches the threshold.
+// The later group of a same-robot pair queries the earlier one. A pair that is
+// the best match in both directions is verified twice, once by each robot, so
+// it is kept twice. Every detection reaches the lowest PR threshold, so the
+// best detection of a query and robot is its best match whenever any match
+// reaches that threshold, and the rule holds at every threshold of the sweep.
+//
+// With --pr-causal (rule.arrival set), a query searches only the groups that
+// arrived before it, as in SB-SLAM, where the robots' bags start together and
+// each keyframe is searched once, against what the other robots have sent so
+// far: an inter-robot pair is then compared once, by its later group.
+RetrievalResult keepBestMatchPerRobot(RetrievalResult retrieval, const CandidateRule& rule) {
+  if (!rule.best_match_per_robot) {
+    return retrieval;
+  }
+  const bool causal = !rule.arrival.empty();
+  std::unordered_map<uint64_t, size_t> best;  // (query group, database robot) -> detection
+  const auto consider = [&](size_t query, size_t robot, size_t index) {
+    const uint64_t key = (static_cast<uint64_t>(query) << 16) | static_cast<uint64_t>(robot);
+    const auto [found, inserted] = best.emplace(key, index);
+    if (!inserted &&
+        retrieval.detections[index].retrieval_score > retrieval.detections[found->second].retrieval_score) {
+      found->second = index;
+    }
+  };
+  for (size_t index = 0; index < retrieval.detections.size(); ++index) {
+    const Detection& detection = retrieval.detections[index];
+    if (detection.first_sequence == std::numeric_limits<size_t>::max() || detection.first_dataset >= (1u << 16)) {
+      throw std::logic_error("--pr-best-match-per-robot needs detections with their groups");
+    }
+    if (detection.first_dataset == detection.second_dataset) {
+      consider(detection.second_sequence, detection.first_dataset, index);
+      continue;
+    }
+    if (causal && (detection.first_sequence >= rule.arrival.size() || detection.second_sequence >= rule.arrival.size())) {
+      throw std::logic_error("--pr-causal: detection group without an arrival time");
+    }
+    const bool second_later =
+        !causal || rule.arrival[detection.second_sequence] >= rule.arrival[detection.first_sequence];
+    const bool first_later =
+        !causal || rule.arrival[detection.first_sequence] > rule.arrival[detection.second_sequence];
+    if (second_later) {
+      consider(detection.second_sequence, detection.first_dataset, index);
+    }
+    if (first_later) {
+      consider(detection.first_sequence, detection.second_dataset, index);
+    }
+  }
+  std::vector<size_t> kept;
+  kept.reserve(best.size());
+  for (const auto& entry : best) {
+    kept.push_back(entry.second);
+  }
+  std::sort(kept.begin(), kept.end());
+  RetrievalResult result;
+  result.candidate_pairs = retrieval.candidate_pairs;
+  result.detections.reserve(kept.size());
+  for (const size_t index : kept) {
+    result.detections.push_back(retrieval.detections[index]);
   }
   return result;
 }
@@ -586,6 +672,10 @@ RetrievalResult retrieveRefinedJist(const cv::Mat& sequence_descriptors,
                                           yawDifference(first_pose, second_pose) <= positive_yaw_difference;
       detection.first_image = &first_selected.images[selected.first_offset];
       detection.second_image = &second_selected.images[selected.second_offset];
+      detection.first_group_image = &first_sequence.images.back();
+      detection.second_group_image = &second_sequence.images.back();
+      detection.first_sequence = static_cast<size_t>(first);
+      detection.second_sequence = static_cast<size_t>(second);
       result.detections.push_back(std::move(detection));
     }
   }
@@ -1313,6 +1403,60 @@ void writePrecisionRecallCurveCsv(const fs::path& output_path,
   }
 }
 
+// Base detections of grouped methods with their groups and selected frames
+// (--pr-detections-csv), for comparing frame selections offline.
+void writeDetectionsCsv(const fs::path& output_path,
+                        const std::vector<Dataset>& datasets,
+                        const std::vector<std::tuple<std::string, std::string, const RetrievalResult*>>& methods) {
+  if (!output_path.parent_path().empty()) {
+    fs::create_directories(output_path.parent_path());
+  }
+  std::ofstream output(output_path);
+  if (!output) {
+    throw std::runtime_error("Failed to open detections CSV: " + output_path.string());
+  }
+  output << "method,evaluation_mode,first_dataset,second_dataset,first_group_image,second_group_image,first_image,"
+            "second_image,retrieval_score\n";
+  for (const auto& [method, mode, retrieval] : methods) {
+    for (const Detection& detection : retrieval->detections) {
+      output << method << ',' << mode << ',' << datasets[detection.first_dataset].name << ','
+             << datasets[detection.second_dataset].name << ',' << detection.first_group_image->string() << ','
+             << detection.second_group_image->string() << ',' << detection.first_image->string() << ','
+             << detection.second_image->string() << ',' << std::setprecision(9) << detection.retrieval_score << '\n';
+    }
+  }
+}
+
+// Rows of a further grouped method, appended to a CSV that
+// writePrecisionRecallCurveCsv() has just written.
+void appendPrecisionRecallCurveRows(const fs::path& output_path,
+                                    const std::string& method,
+                                    const std::string& evaluation_mode,
+                                    const std::string& verification_stage,
+                                    size_t n_seq,
+                                    const RetrievalResult& retrieval,
+                                    const std::vector<GroundTruthLoop>& ground_truth_loops,
+                                    double gt_sample_period,
+                                    double threshold_minimum,
+                                    double threshold_maximum,
+                                    size_t threshold_count) {
+  std::ofstream output(output_path, std::ios::app);
+  if (!output) {
+    throw std::runtime_error("Failed to append to precision-recall CSV: " + output_path.string());
+  }
+  writePrecisionRecallCurveRows(output,
+                                method,
+                                evaluation_mode,
+                                verification_stage,
+                                n_seq,
+                                retrieval,
+                                ground_truth_loops,
+                                gt_sample_period,
+                                threshold_minimum,
+                                threshold_maximum,
+                                threshold_count);
+}
+
 std::string percent(double value) {
   if (!std::isfinite(value)) {
     return "n/a";
@@ -1450,6 +1594,8 @@ int main(int argc, char** argv) {
   fs::path jist_engine_path = "onnx_model/trt/JIST_r18_512_seqgem_frames_fp16.engine";
   fs::path mixvpr_engine_path = "onnx_model/trt/mixvpr_resnet50_512d_fp16.engine";
   fs::path salad_engine_path = "onnx_model/trt/dino_salad_512_32_544d_fp16.engine";
+  fs::path casevpr_backbone_engine_path;
+  fs::path casevpr_encoder_engine_path;
   fs::path xfeat_engine_path = "onnx_model/trt/xfeat_320x224_fp16.engine";
   fs::path lighterglue_engine_path = "onnx_model/trt/lg_320x224_dyn_fp16.engine";
   size_t n_skip = 5;
@@ -1462,6 +1608,7 @@ int main(int argc, char** argv) {
   double min_time_separation = 30.0;
   size_t adaptseq_neighbor_window = 4;
   double gt_sample_period = 1.0;
+  double recall_tolerance = 0.0;
   double temporal_match_tolerance = 5.0;
   VerificationParams verification_params;
   double jist_threshold = 0.9;
@@ -1470,6 +1617,9 @@ int main(int argc, char** argv) {
   fs::path metrics_csv;
   fs::path gt_loops_csv;
   fs::path pr_curve_csv;
+  fs::path pr_detections_csv;
+  bool pr_best_match_per_robot = false;
+  bool pr_causal = false;
   fs::path jist_refinement_candidates_csv;
   size_t pr_threshold_count = 40;
   double pr_jist_threshold_minimum = 0.4;
@@ -1478,6 +1628,8 @@ int main(int argc, char** argv) {
   double pr_mixvpr_threshold_maximum = 0.9;
   double pr_salad_threshold_minimum = 0.0;
   double pr_salad_threshold_maximum = 0.95;
+  double pr_casevpr_threshold_minimum = 0.4;
+  double pr_casevpr_threshold_maximum = 0.99;
   bool pr_verification_enabled = false;
   bool verbose = false;
   fs::path external_detections_csv;
@@ -1501,6 +1653,13 @@ int main(int argc, char** argv) {
       "salad-engine",
       po::value<fs::path>(&salad_engine_path)->default_value(salad_engine_path),
       "DINOv2 SALAD compact 544-D TensorRT engine")(
+      "casevpr-backbone-engine",
+      po::value<fs::path>(&casevpr_backbone_engine_path),
+      "Optional CaseVPR CaseNet backbone engine: with --casevpr-encoder-engine, CaseNet runs once per group on "
+      "JIST's images and its descriptors go through JIST's retrieval and refinements (PR sweep only)")(
+      "casevpr-encoder-engine",
+      po::value<fs::path>(&casevpr_encoder_engine_path),
+      "Optional CaseVPR CaseNet encoder engine")(
       "xfeat-engine",
       po::value<fs::path>(&xfeat_engine_path)->default_value(xfeat_engine_path),
       "XFeat TensorRT engine used for geometric verification")(
@@ -1546,6 +1705,10 @@ int main(int argc, char** argv) {
       "gt-sample-period",
       po::value<double>(&gt_sample_period)->default_value(gt_sample_period),
       "Pose-trajectory sampling period in seconds used for method-independent GT loop queries")(
+      "recall-tolerance",
+      po::value<double>(&recall_tolerance)->default_value(recall_tolerance),
+      "Per-endpoint window in seconds within which a correct detection (selected frame within the positive "
+      "radius and yaw) credits a GT loop; 0 uses --gt-sample-period. The SLAM evaluation of the paper uses 5")(
       "temporal-match-tolerance",
       po::value<double>(&temporal_match_tolerance)->default_value(temporal_match_tolerance),
       "Per-endpoint timestamp tolerance in seconds for temporal-any matching")(
@@ -1574,9 +1737,22 @@ int main(int argc, char** argv) {
       "pr-curve-csv",
       po::value<fs::path>(&pr_curve_csv),
       "Write threshold-swept PR rows; verification is controlled by --pr-enable-verification")(
-      "jist-refinement-candidates-csv",
-      po::value<fs::path>(&jist_refinement_candidates_csv),
-      "Write per-retrieval last-frame versus argmax-frame JIST diagnostics")(
+      "pr-best-match-per-robot",
+      po::bool_switch(&pr_best_match_per_robot),
+      "PR sweep with the SLAM loop-closure rule: each group (or image at --n-seq 0) is searched in every robot's "
+      "database and only its best match there is a candidate; predicted_positives then counts verification "
+      "requests")(
+      "pr-causal",
+      po::bool_switch(&pr_causal),
+      "With --pr-best-match-per-robot: a query searches only the groups that arrived before it, time counted from "
+      "each robot's first image (bags started together, as in the MAES runs of SB-SLAM), so each inter-robot pair is "
+      "compared once, by its later group")(
+      "pr-detections-csv",
+      po::value<fs::path>(&pr_detections_csv),
+      "With --pr-curve-csv: also write the unverified JIST, MixVPR (and CaseVPR) detections at the lowest PR threshold, "
+      "with their groups and selected frames (at --n-seq 0, the framewise MixVPR detections)")("jist-refinement-candidates-csv",
+                                               po::value<fs::path>(&jist_refinement_candidates_csv),
+                                               "Write per-retrieval last-frame versus argmax-frame JIST diagnostics")(
       "pr-enable-verification",
       po::bool_switch(&pr_verification_enabled),
       "Apply XFeat/LightGlue/RANSAC once to the PR sweep's lowest-threshold detection sets")(
@@ -1589,6 +1765,12 @@ int main(int argc, char** argv) {
       "pr-jist-threshold-max",
       po::value<double>(&pr_jist_threshold_maximum)->default_value(pr_jist_threshold_maximum),
       "Maximum JIST threshold for PR sweeping")(
+      "pr-casevpr-threshold-min",
+      po::value<double>(&pr_casevpr_threshold_minimum)->default_value(pr_casevpr_threshold_minimum),
+      "Minimum CaseVPR sequence-score threshold for PR sweeping")(
+      "pr-casevpr-threshold-max",
+      po::value<double>(&pr_casevpr_threshold_maximum)->default_value(pr_casevpr_threshold_maximum),
+      "Maximum CaseVPR sequence-score threshold for PR sweeping")(
       "pr-mixvpr-threshold-min",
       po::value<double>(&pr_mixvpr_threshold_minimum)->default_value(pr_mixvpr_threshold_minimum),
       "Minimum MixVPR threshold for PR sweeping")(
@@ -1638,12 +1820,24 @@ int main(int argc, char** argv) {
     if (adaptseq_neighbor_window == 0) {
       throw std::invalid_argument("--adaptseq-kk must be positive");
     }
+    if (pr_best_match_per_robot && pr_curve_csv.empty()) {
+      throw std::invalid_argument("--pr-best-match-per-robot needs --pr-curve-csv");
+    }
+    if (pr_causal && !pr_best_match_per_robot) {
+      throw std::invalid_argument("--pr-causal needs --pr-best-match-per-robot");
+    }
     if (n_seq == 0 && pr_curve_csv.empty()) {
       throw std::invalid_argument("--n-seq=0 is the framewise MixVPR PR reference and requires --pr-curve-csv");
     }
     if (pose_max_dt < 0.0 || positive_distance < 0.0 || positive_yaw_degrees < 0.0 || positive_yaw_degrees > 180.0 ||
         min_time_separation < 0.0 || gt_sample_period <= 0.0 || temporal_match_tolerance < 0.0) {
       throw std::invalid_argument("Pose, distance, sampling, and temporal thresholds are invalid");
+    }
+    if (recall_tolerance < 0.0) {
+      throw std::invalid_argument("--recall-tolerance must be non-negative");
+    }
+    if (recall_tolerance == 0.0) {
+      recall_tolerance = gt_sample_period;
     }
     if (temporal_match_tolerance < gt_sample_period) {
       throw std::invalid_argument("--temporal-match-tolerance must be at least --gt-sample-period");
@@ -1663,8 +1857,18 @@ int main(int argc, char** argv) {
         pr_jist_threshold_minimum >= pr_jist_threshold_maximum || pr_mixvpr_threshold_minimum < -1.0 ||
         pr_mixvpr_threshold_maximum > 1.0 || pr_mixvpr_threshold_minimum >= pr_mixvpr_threshold_maximum ||
         pr_salad_threshold_minimum < -1.0 || pr_salad_threshold_maximum > 1.0 ||
-        pr_salad_threshold_minimum >= pr_salad_threshold_maximum) {
+        pr_salad_threshold_minimum >= pr_salad_threshold_maximum || pr_casevpr_threshold_minimum < -1.0 ||
+        pr_casevpr_threshold_maximum > 1.0 || pr_casevpr_threshold_minimum >= pr_casevpr_threshold_maximum) {
       throw std::invalid_argument("Precision-recall threshold sweep parameters are invalid");
+    }
+    const bool casevpr_enabled = !casevpr_backbone_engine_path.empty() || !casevpr_encoder_engine_path.empty();
+    if (casevpr_enabled) {
+      if (casevpr_backbone_engine_path.empty() || casevpr_encoder_engine_path.empty()) {
+        throw std::invalid_argument("CaseVPR needs both --casevpr-backbone-engine and --casevpr-encoder-engine");
+      }
+      if (pr_curve_csv.empty() || n_seq == 0) {
+        throw std::invalid_argument("CaseVPR is only evaluated in the grouped PR sweep (--pr-curve-csv, --n-seq > 0)");
+      }
     }
 
     std::vector<Dataset> datasets;
@@ -1711,6 +1915,7 @@ int main(int argc, char** argv) {
     std::cout << "Method-independent GT radius search\n"
               << "  Datasets:             " << datasets.size() << '\n'
               << "  GT query sampling:    " << gt_sample_period << " s\n"
+              << "  Recall window:        +/-" << recall_tolerance << " s at both loop endpoints\n"
               << "  Positive radius:      " << positive_distance << " m\n"
               << "  Positive yaw error:   " << positive_yaw_degrees << " deg\n"
               << "  Same-run exclusion:   " << min_time_separation << " s\n"
@@ -1774,7 +1979,7 @@ int main(int argc, char** argv) {
                                     n_seq,
                                     external,
                                     ground_truth_loops,
-                                    gt_sample_period,
+                                    recall_tolerance,
                                     threshold_minimum,
                                     threshold_maximum,
                                     pr_threshold_count);
@@ -1792,11 +1997,15 @@ int main(int argc, char** argv) {
     std::vector<Sequence> sequences;
     size_t source_image_count = 0;
     double maximum_pose_dt = 0.0;
+    std::vector<double> dataset_start_times(datasets.size(), 0.0);
     std::cout << "Image datasets and method inputs\n";
     for (size_t dataset_index = 0; dataset_index < datasets.size(); ++dataset_index) {
       const Dataset& dataset = datasets[dataset_index];
       const std::vector<fs::path> images = listImages(dataset.image_dir);
       source_image_count += images.size();
+      if (!images.empty()) {
+        dataset_start_times[dataset_index] = imageTimestampSeconds(images.front());
+      }
       const size_t logical_group_size = n_seq == 0 ? 1 : n_seq;
       size_t skipped_images = 0;
       std::vector<Sequence> dataset_sequences = makeSequences(images,
@@ -1825,6 +2034,14 @@ int main(int argc, char** argv) {
     }
     if (sequences.size() < 2) {
       throw std::runtime_error("Fewer than two complete sequences are available for comparison");
+    }
+    CandidateRule candidate_rule;
+    candidate_rule.best_match_per_robot = pr_best_match_per_robot;
+    if (pr_causal) {
+      candidate_rule.arrival.reserve(sequences.size());
+      for (const Sequence& sequence : sequences) {
+        candidate_rule.arrival.push_back(sequence.timestamp - dataset_start_times[sequence.dataset_index]);
+      }
     }
 
     std::cout << "  Total:        " << source_image_count << " images -> " << sequences.size()
@@ -1877,19 +2094,30 @@ int main(int argc, char** argv) {
         }
       }
 
-      const RetrievalResult mixvpr_framewise = retrieveMethod(mixvpr_descriptors,
-                                                              sequences,
-                                                              pr_mixvpr_threshold_minimum,
-                                                              positive_distance,
-                                                              positive_yaw_difference,
-                                                              min_time_separation);
+      const RetrievalResult mixvpr_framewise = keepBestMatchPerRobot(retrieveMethod(mixvpr_descriptors,
+                                                                                    sequences,
+                                                                                    pr_mixvpr_threshold_minimum,
+                                                                                    positive_distance,
+                                                                                    positive_yaw_difference,
+                                                                                    min_time_separation),
+                                                                     candidate_rule);
       RetrievalResult mixvpr_output;
       std::string verification_stage = "off";
       std::cout << "\nFramewise MixVPR precision-recall reference\n"
                 << "  Thresholds:       " << pr_mixvpr_threshold_maximum << " -> " << pr_mixvpr_threshold_minimum
                 << '\n'
                 << "  Points:           " << pr_threshold_count << '\n'
+                << "  Candidates:       "
+                << (pr_best_match_per_robot ? (pr_causal ? "best match per query and robot among earlier images "
+                                                         "(causal)"
+                                                       : "best match per query and robot")
+                                            : "every pair above the threshold")
+                << '\n'
                 << "  Base detections:  " << mixvpr_framewise.detections.size() << '\n';
+      if (!pr_detections_csv.empty()) {
+        writeDetectionsCsv(pr_detections_csv, datasets, {{"MixVPR", "every-frame", &mixvpr_framewise}});
+        std::cout << "  Wrote detections: " << pr_detections_csv << '\n';
+      }
 
       if (pr_verification_enabled) {
         if (!fs::is_regular_file(xfeat_engine_path)) {
@@ -1922,7 +2150,7 @@ int main(int argc, char** argv) {
       writePrecisionRecallCurveCsv(pr_curve_csv,
                                    n_seq,
                                    ground_truth_loops,
-                                   gt_sample_period,
+                                   recall_tolerance,
                                    temporal_match_tolerance,
                                    empty_retrieval,
                                    empty_retrieval,
@@ -2016,6 +2244,26 @@ int main(int argc, char** argv) {
         static_cast<int>(sequences.size() * jist_input_frames), jist.get_descriptor_dim(), CV_32F);
     cv::Mat mixvpr_descriptors(static_cast<int>(sequences.size()), mixvpr.get_descriptor_dim(), CV_32F);
     cv::Mat salad_descriptors(static_cast<int>(sequences.size()), salad.get_descriptor_dim(), CV_32F);
+
+    // Optional CaseNet: one run per group on the same images as JIST, so that its
+    // descriptors can go through JIST's retrieval and refinements.
+    std::unique_ptr<xfeat::CaseVprTRT> casevpr;
+    cv::Mat casevpr_descriptors;
+    cv::Mat casevpr_frame_descriptors;
+    double casevpr_inference_ms = 0.0;
+    if (casevpr_enabled) {
+      xfeat::CaseVprTRT::Params casevpr_params;
+      casevpr_params.model_path = casevpr_backbone_engine_path.string();
+      casevpr_params.encoder_model_path = casevpr_encoder_engine_path.string();
+      casevpr_params.verbose = verbose;
+      casevpr = std::make_unique<xfeat::CaseVprTRT>(casevpr_params);
+      if (static_cast<size_t>(casevpr->get_seq_length()) != jist_input_frames) {
+        throw std::runtime_error("The CaseVPR encoder window must equal the JIST input length");
+      }
+      casevpr_descriptors.create(static_cast<int>(sequences.size()), casevpr->get_descriptor_dim(), CV_32F);
+      casevpr_frame_descriptors.create(
+          static_cast<int>(sequences.size() * jist_input_frames), casevpr->get_descriptor_dim(), CV_32F);
+    }
     double jist_inference_ms = 0.0;
     double mixvpr_inference_ms = 0.0;
     double salad_inference_ms = 0.0;
@@ -2024,6 +2272,7 @@ int main(int argc, char** argv) {
               << "  JIST:   " << jist_input_frames << " uniformly spaced images across each logical group\n"
               << "  MixVPR: final image of the same logical group\n"
               << "  SALAD:  final image of the same logical group\n"
+              << (casevpr ? "  CaseVPR: the JIST images of the same logical group, one CaseNet run\n" : "")
               << "  Extracting " << sequences.size() << " descriptor sets...\n";
     for (size_t index = 0; index < sequences.size(); ++index) {
       const std::vector<cv::Mat> images = loadJistImages(sequences[index], jist_input_frames);
@@ -2046,6 +2295,16 @@ int main(int argc, char** argv) {
       cv::Mat salad_descriptor = salad.infer(images.back());
       salad_inference_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
       salad_descriptor.copyTo(salad_descriptors.row(static_cast<int>(index)));
+
+      if (casevpr) {
+        start = std::chrono::steady_clock::now();
+        const xfeat::CaseVprTRT::InferenceResult casevpr_result = casevpr->infer_with_frame_descriptors(images);
+        casevpr_inference_ms +=
+            std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        casevpr_result.sequence_descriptor.copyTo(casevpr_descriptors.row(static_cast<int>(index)));
+        casevpr_result.frame_descriptors.copyTo(
+            casevpr_frame_descriptors.rowRange(first_frame_row, first_frame_row + static_cast<int>(jist_input_frames)));
+      }
 
       if ((index + 1) % 50 == 0 || index + 1 == sequences.size()) {
         std::cout << "    " << (index + 1) << " / " << sequences.size() << '\n';
@@ -2072,42 +2331,129 @@ int main(int argc, char** argv) {
                 << "  MixVPR thresholds: " << pr_mixvpr_threshold_maximum << " -> " << pr_mixvpr_threshold_minimum
                 << '\n'
                 << "  SALAD thresholds:  " << pr_salad_threshold_maximum << " -> " << pr_salad_threshold_minimum << '\n'
-                << "  Points per curve:  " << pr_threshold_count << '\n';
-      const RetrievalResult jist_last_pr = retrieveMethod(jist_descriptors,
-                                                          sequences,
-                                                          pr_jist_threshold_minimum,
-                                                          positive_distance,
-                                                          positive_yaw_difference,
-                                                          min_time_separation);
-      const RetrievalResult jist_frame_argmax_pr = retrieveFrameRefinedJist(jist_descriptors,
-                                                                            jist_frame_descriptors,
-                                                                            sequences,
-                                                                            jist_input_frames,
-                                                                            pr_jist_threshold_minimum,
-                                                                            positive_distance,
-                                                                            positive_yaw_difference,
-                                                                            min_time_separation);
-      const RetrievalResult jist_adaptseq_pr = retrieveAdaptSeqRefinedJist(jist_descriptors,
-                                                                           jist_frame_descriptors,
-                                                                           sequences,
-                                                                           jist_input_frames,
-                                                                           adaptseq_neighbor_window,
-                                                                           pr_jist_threshold_minimum,
-                                                                           positive_distance,
-                                                                           positive_yaw_difference,
-                                                                           min_time_separation);
-      const RetrievalResult mixvpr_last_pr = retrieveMethod(mixvpr_descriptors,
+                << "  Points per curve:  " << pr_threshold_count << '\n'
+                << "  Candidates:        "
+                << (pr_best_match_per_robot ? (pr_causal ? "best match per query and robot among earlier groups "
+                                                         "(causal SLAM loop-closure rule)"
+                                                       : "best match per query and robot (SLAM loop-closure rule)")
+                                            : "every pair above the threshold")
+                << '\n';
+      const RetrievalResult jist_last_pr = keepBestMatchPerRobot(retrieveMethod(jist_descriptors,
+                                                                                sequences,
+                                                                                pr_jist_threshold_minimum,
+                                                                                positive_distance,
+                                                                                positive_yaw_difference,
+                                                                                min_time_separation),
+                                                                 candidate_rule);
+      const RetrievalResult jist_frame_argmax_pr =
+          keepBestMatchPerRobot(retrieveFrameRefinedJist(jist_descriptors,
+                                                         jist_frame_descriptors,
+                                                         sequences,
+                                                         jist_input_frames,
+                                                         pr_jist_threshold_minimum,
+                                                         positive_distance,
+                                                         positive_yaw_difference,
+                                                         min_time_separation),
+                                candidate_rule);
+      const RetrievalResult jist_adaptseq_pr =
+          keepBestMatchPerRobot(retrieveAdaptSeqRefinedJist(jist_descriptors,
+                                                            jist_frame_descriptors,
                                                             sequences,
-                                                            pr_mixvpr_threshold_minimum,
+                                                            jist_input_frames,
+                                                            adaptseq_neighbor_window,
+                                                            pr_jist_threshold_minimum,
                                                             positive_distance,
                                                             positive_yaw_difference,
-                                                            min_time_separation);
-      const RetrievalResult salad_last_pr = retrieveMethod(salad_descriptors,
-                                                           sequences,
-                                                           pr_salad_threshold_minimum,
-                                                           positive_distance,
-                                                           positive_yaw_difference,
-                                                           min_time_separation);
+                                                            min_time_separation),
+                                candidate_rule);
+      const RetrievalResult mixvpr_last_pr = keepBestMatchPerRobot(retrieveMethod(mixvpr_descriptors,
+                                                                                  sequences,
+                                                                                  pr_mixvpr_threshold_minimum,
+                                                                                  positive_distance,
+                                                                                  positive_yaw_difference,
+                                                                                  min_time_separation),
+                                                                   candidate_rule);
+      const RetrievalResult salad_last_pr = keepBestMatchPerRobot(retrieveMethod(salad_descriptors,
+                                                                                 sequences,
+                                                                                 pr_salad_threshold_minimum,
+                                                                                 positive_distance,
+                                                                                 positive_yaw_difference,
+                                                                                 min_time_separation),
+                                                                  candidate_rule);
+      // CaseVPR descriptors through JIST's retrieval and refinements.
+      RetrievalResult casevpr_last_pr;
+      RetrievalResult casevpr_frame_argmax_pr;
+      RetrievalResult casevpr_adaptseq_pr;
+      if (casevpr) {
+        std::cout << "  CaseVPR thresholds: " << pr_casevpr_threshold_maximum << " -> " << pr_casevpr_threshold_minimum
+                  << '\n';
+        casevpr_last_pr = keepBestMatchPerRobot(retrieveMethod(casevpr_descriptors,
+                                                               sequences,
+                                                               pr_casevpr_threshold_minimum,
+                                                               positive_distance,
+                                                               positive_yaw_difference,
+                                                               min_time_separation),
+                                                candidate_rule);
+        casevpr_frame_argmax_pr = keepBestMatchPerRobot(retrieveFrameRefinedJist(casevpr_descriptors,
+                                                                                 casevpr_frame_descriptors,
+                                                                                 sequences,
+                                                                                 jist_input_frames,
+                                                                                 pr_casevpr_threshold_minimum,
+                                                                                 positive_distance,
+                                                                                 positive_yaw_difference,
+                                                                                 min_time_separation),
+                                                        candidate_rule);
+        casevpr_adaptseq_pr = keepBestMatchPerRobot(retrieveAdaptSeqRefinedJist(casevpr_descriptors,
+                                                                                casevpr_frame_descriptors,
+                                                                                sequences,
+                                                                                jist_input_frames,
+                                                                                adaptseq_neighbor_window,
+                                                                                pr_casevpr_threshold_minimum,
+                                                                                positive_distance,
+                                                                                positive_yaw_difference,
+                                                                                min_time_separation),
+                                                    candidate_rule);
+        std::cout << "  Base CaseVPR detections: last=" << casevpr_last_pr.detections.size()
+                  << ", frame-argmax=" << casevpr_frame_argmax_pr.detections.size()
+                  << ", AdaptSeq-V2=" << casevpr_adaptseq_pr.detections.size() << " (CaseNet "
+                  << casevpr_inference_ms / sequences.size() << " ms/group)\n";
+      }
+      if (!pr_detections_csv.empty()) {
+        std::vector<std::tuple<std::string, std::string, const RetrievalResult*>> dumped = {
+            {"JIST", "last-frame", &jist_last_pr},
+            {"JIST", "frame-argmax", &jist_frame_argmax_pr},
+            {"JIST", "adaptseq-v2", &jist_adaptseq_pr},
+            {"MixVPR", "last-frame", &mixvpr_last_pr},
+            {"SALAD", "last-frame", &salad_last_pr}};
+        if (casevpr) {
+          dumped.insert(dumped.end(),
+                        {{"CaseVPR", "last-frame", &casevpr_last_pr},
+                         {"CaseVPR", "frame-argmax", &casevpr_frame_argmax_pr},
+                         {"CaseVPR", "adaptseq-v2", &casevpr_adaptseq_pr}});
+        }
+        writeDetectionsCsv(pr_detections_csv, datasets, dumped);
+        std::cout << "  Wrote detections: " << pr_detections_csv << '\n';
+      }
+      const auto write_casevpr_curves = [&](const RetrievalResult& last,
+                                            const RetrievalResult& frame_argmax,
+                                            const RetrievalResult& adaptseq,
+                                            const std::string& verification_stage) {
+        for (const auto& [mode, retrieval] : {std::pair<const char*, const RetrievalResult*>{"last-frame", &last},
+                                              {"frame-argmax", &frame_argmax},
+                                              {"adaptseq-v2", &adaptseq}}) {
+          appendPrecisionRecallCurveRows(pr_curve_csv,
+                                         "CaseVPR",
+                                         mode,
+                                         verification_stage,
+                                         n_seq,
+                                         *retrieval,
+                                         ground_truth_loops,
+                                         recall_tolerance,
+                                         pr_casevpr_threshold_minimum,
+                                         pr_casevpr_threshold_maximum,
+                                         pr_threshold_count);
+        }
+      };
       const auto write_pr_curves = [&](const RetrievalResult& jist_last,
                                        const RetrievalResult& jist_refined,
                                        const RetrievalResult& jist_adaptseq,
@@ -2117,7 +2463,7 @@ int main(int argc, char** argv) {
         writePrecisionRecallCurveCsv(pr_curve_csv,
                                      n_seq,
                                      ground_truth_loops,
-                                     gt_sample_period,
+                                     recall_tolerance,
                                      temporal_match_tolerance,
                                      jist_last,
                                      jist_refined,
@@ -2165,6 +2511,12 @@ int main(int argc, char** argv) {
                         mixvpr_last_verified,
                         salad_last_verified,
                         "verified");
+        if (casevpr) {
+          write_casevpr_curves(verifier.filter(casevpr_last_pr),
+                               verifier.filter(casevpr_frame_argmax_pr),
+                               verifier.filter(casevpr_adaptseq_pr),
+                               "verified");
+        }
         const double verification_ms = stats.feature_extraction_ms + stats.lighterglue_ms + stats.ransac_ms;
         std::cout << "  Verified detections: JIST=" << jist_last_verified.detections.size()
                   << ", JIST-refined=" << jist_frame_argmax_verified.detections.size()
@@ -2176,6 +2528,9 @@ int main(int argc, char** argv) {
                   << ", timed-ms=" << verification_ms << '\n';
       } else {
         write_pr_curves(jist_last_pr, jist_frame_argmax_pr, jist_adaptseq_pr, mixvpr_last_pr, salad_last_pr, "off");
+        if (casevpr) {
+          write_casevpr_curves(casevpr_last_pr, casevpr_frame_argmax_pr, casevpr_adaptseq_pr, "off");
+        }
         std::cout << "  Verification: OFF (XFeat/LightGlue engines were not loaded)\n";
       }
       std::cout << "  Wrote PR CSV: " << pr_curve_csv << '\n';
@@ -2242,7 +2597,7 @@ int main(int argc, char** argv) {
       return evaluateDetections(retrieval.detections,
                                 retrieval.candidate_pairs,
                                 ground_truth_loops,
-                                gt_sample_period,
+                                recall_tolerance,
                                 temporal_match_tolerance,
                                 mode);
     };

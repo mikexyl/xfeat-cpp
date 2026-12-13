@@ -17,22 +17,43 @@ from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
-# Per-image curves stored under n_seq = 0 and drawn in every panel. MixVPR comes
-# from this script's own --n-seq 0 sweep. CaseVPR (its official Python
-# sequence-to-frame pipeline) is merged in by python/eval_casevpr_seq2frame.py
-# and has no geometric verification stage. CaseVPR rows at a panel's n_seq
-# (eval_casevpr_seq2frame.py --n-seq, the window spread over n_seq images)
-# replace the n_seq = 0 curve in that panel. seq2frame-group rows (--group-queries,
-# one query per group) exist only at n_seq > 0 and are drawn where present.
+# Reference curves. MixVPR every-frame comes from this script's own --n-seq 0
+# sweep. CaseVPR rows are merged in by python/eval_casevpr_seq2frame.py and have
+# no geometric verification stage: seq2frame runs CaseNet at every image (n_seq = 0,
+# or its window spread over n_seq images at n_seq > 0), seq2frame-group
+# (--group-queries) once per group. The last field marks the curves that run
+# once per group: only those are drawn in the grouped (n_seq > 0) panels; the
+# per-image ones appear only in an n_seq = 0 panel.
 REFERENCE_VARIANTS = (
-    ("MixVPR", "every-frame", "MixVPR (reference)", "#111827", "--"),
-    ("CaseVPR", "seq2frame", "CaseVPR (seq2frame)", "#d97706", "-."),
-    ("CaseVPR", "seq2frame-group", "CaseVPR (per group)", "#92400e", ":"),
+    ("MixVPR", "every-frame", "MixVPR (reference)", "#111827", "--", False),
+    ("CaseVPR", "seq2frame", "CaseVPR (seq2frame)", "#d97706", "-.", False),
+    ("CaseVPR", "seq2frame-group", "CaseVPR (per group)", "#92400e", ":", True),
 )
 SWEPT_REFERENCE = ("MixVPR", "every-frame")
-EXTERNAL_REFERENCES = {("CaseVPR", "seq2frame"), ("CaseVPR", "seq2frame-group")}
+# JIST,seq2frame-group: JIST descriptors in CaseVPR's per-group back-end
+# (eval_casevpr_seq2frame.py --network jist).
+EXTERNAL_REFERENCES = {
+    ("CaseVPR", "seq2frame"),
+    ("CaseVPR", "seq2frame-group"),
+    ("JIST", "seq2frame-group"),
+}
+# CaseNet in this benchmark's grouped pipeline (--casevpr-backbone-engine).
+CASEVPR_PIPELINE_VARIANTS = {
+    ("CaseVPR", "last-frame"),
+    ("CaseVPR", "frame-argmax"),
+    ("CaseVPR", "adaptseq-v2"),
+}
 # Grouped (n_seq > 0) variants that older cached CSVs may not contain.
-OPTIONAL_VARIANTS = {("JIST", "adaptseq-v2")} | EXTERNAL_REFERENCES
+OPTIONAL_VARIANTS = {("JIST", "adaptseq-v2")} | EXTERNAL_REFERENCES | CASEVPR_PIPELINE_VARIANTS
+# Network x matching strategy figure (pr_curves_strategies*): each network with
+# this benchmark's pair thresholding and frame-argmax, and with CaseVPR's
+# per-group seq2frame back-end.
+STRATEGY_VARIANTS = (
+    ("JIST", "frame-argmax", "JIST, frame-argmax", "#7c3aed", "-"),
+    ("JIST", "seq2frame-group", "JIST, seq2frame", "#7c3aed", "--"),
+    ("CaseVPR", "frame-argmax", "CaseVPR, frame-argmax", "#d97706", "-"),
+    ("CaseVPR", "seq2frame-group", "CaseVPR, seq2frame", "#d97706", "--"),
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -95,8 +116,27 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--min-time-separation", type=float, default=30.0)
     parser.add_argument("--gt-sample-period", type=float, default=1.0)
     parser.add_argument("--temporal-match-tolerance", type=float, default=5.0)
+    parser.add_argument(
+        "--recall-tolerance",
+        type=float,
+        default=0.0,
+        help="seconds within which a correct detection credits a GT loop; 0 uses --gt-sample-period, "
+        "5 is the SLAM evaluation of the paper",
+    )
     parser.add_argument("--pose-max-dt", type=float, default=0.02)
     parser.add_argument("--skip-unposed-images", action="store_true")
+    parser.add_argument(
+        "--best-match-per-robot",
+        action="store_true",
+        help="candidates follow the SLAM loop-closure rule (best match per query and robot); "
+        "for plot_recall_vs_communication.py",
+    )
+    parser.add_argument(
+        "--causal",
+        action="store_true",
+        help="with --best-match-per-robot: a query searches only earlier groups (time from each robot's first "
+        "image), so each inter-robot pair is compared once, as in SB-SLAM (benchmark --pr-causal)",
+    )
     parser.add_argument("--threshold-count", type=int, default=40)
     parser.add_argument("--jist-threshold-min", type=float, default=0.4)
     parser.add_argument("--jist-threshold-max", type=float, default=0.99)
@@ -105,6 +145,15 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--salad-threshold-min", type=float, default=0.0)
     parser.add_argument("--salad-threshold-max", type=float, default=0.95)
     parser.add_argument("--jobs", type=int, default=4)
+    parser.add_argument(
+        "--casevpr-backbone-engine",
+        type=Path,
+        help="With --casevpr-encoder-engine: also run CaseNet once per group and put its descriptors "
+        "through the same retrieval and refinements as JIST (CaseVPR last-frame/frame-argmax/adaptseq-v2)",
+    )
+    parser.add_argument("--casevpr-encoder-engine", type=Path)
+    parser.add_argument("--casevpr-threshold-min", type=float, default=0.4)
+    parser.add_argument("--casevpr-threshold-max", type=float, default=0.99)
     parser.add_argument(
         "--max-sequences",
         type=int,
@@ -143,9 +192,12 @@ def parse_args() -> argparse.Namespace:
         (args.jist_threshold_min, args.jist_threshold_max, "JIST"),
         (args.mixvpr_threshold_min, args.mixvpr_threshold_max, "MixVPR"),
         (args.salad_threshold_min, args.salad_threshold_max, "SALAD"),
+        (args.casevpr_threshold_min, args.casevpr_threshold_max, "CaseVPR"),
     ):
         if not -1 <= minimum < maximum <= 1:
             parser.error(f"Invalid {label} threshold range")
+    if (args.casevpr_backbone_engine is None) != (args.casevpr_encoder_engine is None):
+        parser.error("--casevpr-backbone-engine and --casevpr-encoder-engine go together")
     if (
         args.xfeat_top_k <= 0
         or args.verification_min_matches < 8
@@ -193,6 +245,8 @@ def run_sweep(args: argparse.Namespace, n_seq: int, output_dir: Path) -> list[di
         str(args.gt_sample_period),
         "--temporal-match-tolerance",
         str(args.temporal_match_tolerance),
+        "--recall-tolerance",
+        str(args.recall_tolerance),
         "--pose-max-dt",
         str(args.pose_max_dt),
         "--max-sequences",
@@ -242,6 +296,25 @@ def run_sweep(args: argparse.Namespace, n_seq: int, output_dir: Path) -> list[di
         )
     if args.skip_unposed_images:
         command.append("--skip-unposed-images")
+    if args.best_match_per_robot:
+        command.append("--pr-best-match-per-robot")
+        if args.causal:
+            command.append("--pr-causal")
+    elif args.causal:
+        raise SystemExit("--causal needs --best-match-per-robot")
+    if args.casevpr_backbone_engine is not None and n_seq > 0:
+        command.extend(
+            [
+                "--casevpr-backbone-engine",
+                str(project_path(args.casevpr_backbone_engine)),
+                "--casevpr-encoder-engine",
+                str(project_path(args.casevpr_encoder_engine)),
+                "--pr-casevpr-threshold-min",
+                str(args.casevpr_threshold_min),
+                "--pr-casevpr-threshold-max",
+                str(args.casevpr_threshold_max),
+            ]
+        )
     print(f"Starting PR sweep n_seq={n_seq}; log: {log_path}", flush=True)
     with log_path.open("w", encoding="utf-8") as log:
         process = subprocess.run(
@@ -359,7 +432,7 @@ def consolidate_gt(args: argparse.Namespace, output_dir: Path) -> Path:
     return destination
 
 
-def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path) -> tuple[Path, Path]:
+def pyplot(args: argparse.Namespace, output_dir: Path):
     os.environ.setdefault("MPLCONFIGDIR", str(output_dir / ".matplotlib"))
     import matplotlib
 
@@ -382,6 +455,39 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
             "ps.fonttype": 42,
         }
     )
+    return plt
+
+
+def style_axis(axis, n_seq: int) -> None:
+    axis.set_title(
+        rf"$n_{{\mathrm{{seq}}}} = {n_seq}$"
+        if n_seq > 0
+        else r"Per-image references ($n_{\mathrm{seq}} = 0$)"
+    )
+    axis.set_xlim(-1, 101)
+    axis.set_ylim(-1, 101)
+    axis.set_aspect("equal", adjustable="box")
+    axis.set_xticks(range(0, 101, 50))
+    axis.set_yticks(range(0, 101, 25))
+    axis.grid(True, color="#d1d5db", linewidth=0.45)
+    axis.tick_params(direction="in", length=2.5, width=0.6)
+    for spine in axis.spines.values():
+        spine.set_linewidth(0.7)
+
+
+def pr_points(curve: list[dict[str, str]]) -> list[tuple[float, float]]:
+    points = [
+        (100.0 * float(row["recall"]), 100.0 * float(row["precision"]))
+        for row in curve
+        if math.isfinite(float(row["precision"]))
+    ]
+    if not points or points[0] != (0.0, 100.0):
+        points.insert(0, (0.0, 100.0))
+    return points
+
+
+def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path) -> tuple[Path, Path]:
+    plt = pyplot(args, output_dir)
 
     plot_rows = [
         row
@@ -417,19 +523,15 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
         )
 
     reference_curves = []
-    for method, mode, label, color, linestyle in REFERENCE_VARIANTS:
-        per_image = sorted_curve(0, method, mode)
-        matched = {
-            n_seq: sorted_curve(n_seq, method, mode) for n_seq in panel_sizes if n_seq > 0
+    for method, mode, label, color, linestyle, per_group in REFERENCE_VARIANTS:
+        # Grouped panels show only curves that run once per group; an n_seq = 0
+        # panel shows the per-image ones.
+        per_panel = {
+            n_seq: (sorted_curve(n_seq, method, mode) if per_group else [])
+            if n_seq > 0
+            else ([] if per_group else sorted_curve(0, method, mode))
+            for n_seq in panel_sizes
         }
-        matched = {n_seq: curve for n_seq, curve in matched.items() if curve}
-        if matched and per_image and len(matched) != len(panel_sizes):
-            print(
-                f"Warning: {label} has window-matched rows for n_seq={sorted(matched)} only; "
-                "the other panels show its n_seq=0 curve",
-                file=sys.stderr,
-            )
-        per_panel = {n_seq: matched.get(n_seq, per_image) for n_seq in panel_sizes}
         if any(per_panel.values()):
             reference_curves.append((per_panel, label, color, linestyle))
     unknown_references = {
@@ -496,20 +598,7 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
                 linewidth=1.4,
                 label=label,
             )
-        axis.set_title(
-            rf"$n_{{\mathrm{{seq}}}} = {n_seq}$"
-            if n_seq > 0
-            else r"Per-image references ($n_{\mathrm{seq}} = 0$)"
-        )
-        axis.set_xlim(-1, 101)
-        axis.set_ylim(-1, 101)
-        axis.set_aspect("equal", adjustable="box")
-        axis.set_xticks(range(0, 101, 50))
-        axis.set_yticks(range(0, 101, 25))
-        axis.grid(True, color="#d1d5db", linewidth=0.45)
-        axis.tick_params(direction="in", length=2.5, width=0.6)
-        for spine in axis.spines.values():
-            spine.set_linewidth(0.7)
+        style_axis(axis, n_seq)
 
     legend_items = {}
     for axis in axes.flat:
@@ -574,6 +663,82 @@ def plot(rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path)
     return png_path, pdf_path
 
 
+def plot_strategies(
+    rows: list[dict[str, str]], args: argparse.Namespace, output_dir: Path
+) -> tuple[Path, Path] | None:
+    """JIST and CaseNet, each under both matching strategies (STRATEGY_VARIANTS)."""
+    strategy_keys = {(method, mode) for method, mode, *_ in STRATEGY_VARIANTS}
+    plot_rows = [
+        row
+        for row in rows
+        if row.get("evaluation_scope", "all") == args.plot_scope
+        and int(row["n_seq"]) > 0
+        and (row["method"], row["evaluation_mode"]) in strategy_keys
+    ]
+    group_sizes = sorted({int(row["n_seq"]) for row in plot_rows})
+    if not group_sizes:
+        return None
+    panel_sizes = [n_seq for n_seq in group_sizes if n_seq in (5, 10, 15)] or group_sizes
+    plt = pyplot(args, output_dir)
+    fig, axes = plt.subplots(1, len(panel_sizes), figsize=(3.5, 2.25), squeeze=False, sharey=True)
+    for axis, n_seq in zip(axes.flat, panel_sizes, strict=False):
+        for method, mode, label, color, linestyle in STRATEGY_VARIANTS:
+            curve = sorted(
+                (
+                    row
+                    for row in plot_rows
+                    if int(row["n_seq"]) == n_seq
+                    and row["method"] == method
+                    and row["evaluation_mode"] == mode
+                ),
+                key=lambda row: float(row["threshold"]),
+                reverse=True,
+            )
+            if not curve:
+                continue
+            points = pr_points(curve)
+            axis.plot(
+                [point[0] for point in points],
+                [point[1] for point in points],
+                color=color,
+                linestyle=linestyle,
+                linewidth=1.3,
+                label=label,
+            )
+        style_axis(axis, n_seq)
+    legend_items = {}
+    for axis in axes.flat:
+        for handle, label in zip(*axis.get_legend_handles_labels(), strict=True):
+            legend_items.setdefault(label, handle)
+    labels = [label for *_, label, _, _ in STRATEGY_VARIANTS if label in legend_items]
+    fig.legend(
+        [legend_items[label] for label in labels],
+        labels,
+        loc="lower center",
+        bbox_to_anchor=(0.5, 0.02),
+        ncol=2,
+        frameon=False,
+        handlelength=2.2,
+        handletextpad=0.5,
+        columnspacing=1.0,
+        fontsize=8,
+    )
+    axes.flat[0].set_ylabel("Precision (%)", labelpad=2)
+    fig.supxlabel("Recall (%)", fontsize=8, y=0.25)
+    fig.subplots_adjust(left=0.12, right=0.985, bottom=0.40, top=0.91, wspace=0.18)
+    filename_stem = "pr_curves_strategies" + ("_verified" if args.verification else "")
+    if args.plot_scope != "all":
+        filename_stem += f"_{args.plot_scope}"
+    png_path = output_dir / f"{filename_stem}.png"
+    pdf_path = output_dir / f"{filename_stem}.pdf"
+    fig.savefig(png_path, dpi=300)
+    fig.savefig(pdf_path)
+    if args.show:
+        plt.show()
+    plt.close(fig)
+    return png_path, pdf_path
+
+
 def main() -> int:
     args = parse_args()
     default_output = Path(
@@ -624,6 +789,10 @@ def main() -> int:
     print(f"PR CSV:  {consolidated_path}")
     print(f"Plot PNG: {png_path}")
     print(f"Plot PDF: {pdf_path}")
+    strategy_paths = plot_strategies(rows, args, output_dir)
+    if strategy_paths:
+        print(f"Strategy plot PNG: {strategy_paths[0]}")
+        print(f"Strategy plot PDF: {strategy_paths[1]}")
     return 0
 
 

@@ -1,0 +1,13 @@
+--- a/src/absolute_pose/modules/Epnp.cpp
++++ b/src/absolute_pose/modules/Epnp.cpp
+@@ -719,8 +719,8 @@
+ {
+   Eigen::Matrix<double,4,6> A = A_orig.transpose();
+ 
+-  static int max_nr = 0;
+-  static double * A1, * A2;
++  thread_local static int max_nr = 0;  // thread_local: the replay runs EPnP on several threads
++  thread_local static double * A1, * A2;
+ 
+   const int nr = A_orig.rows();
+   const int nc = A_orig.cols();

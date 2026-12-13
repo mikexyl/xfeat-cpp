@@ -94,12 +94,19 @@ Outputs in `--output-dir` (default `output/casevpr_seq2frame`):
 | `pr_casevpr_seq2frame.log` | Scorer output, including how many detections pass the pose/temporal rules |
 | `ground_truth_loops.csv` | GT loops used for scoring |
 
+`--recall-tolerance S` scores with a recall window of +/-S s at both loop
+endpoints (default 0 = `--gt-sample-period`, as in the benchmark; the paper's
+SLAM evaluation uses 5). With `--score-only` it rescores existing detections,
+for example the 5 s runs of `docs/JIST_FRAME_REFINEMENT.md`.
+
 `--merge-into` writes a `.bak` copy, then replaces any earlier CaseVPR rows at the
 same `n_seq`. It
 refuses to merge when the column set differs, or when the GT loops differ from
-the sweep's `ground_truth_loops.csv` in the same directory. The plotter draws
-`CaseVPR (seq2frame)` as a dash-dot reference curve in every panel, except in
-panels that have window-matched rows (see `--n-seq` below). A later
+the sweep's `ground_truth_loops.csv` in the same directory. The grouped
+(`n_seq > 0`) panels of `plot_jist_mixvpr_pr.py` show only methods that run
+once per group. This per-image curve, like the framewise MixVPR reference, is
+drawn only in an `n_seq=0` panel, which appears when the CSV has no grouped
+rows; the per-group CaseVPR curve comes from `--group-queries` below. A later
 `plot_jist_mixvpr_pr.py --n-seq 0 --append` replaces only the MixVPR reference
 and keeps the CaseVPR rows.
 
@@ -205,9 +212,9 @@ sizes, so a rerun with the same engines only repeats the matching.
 ### Windows matched to n_seq (`--n-seq`)
 
 By default CaseVPR sees 5 consecutive retained images, the span of the grouped
-methods at `n_seq=5`. Its rows sit at `n_seq=0`, so the same curve appears in
-every panel. With `--n-seq N` (TensorRT only), CaseVPR instead sees the time
-span of the grouped methods at `n_seq=N`:
+methods at `n_seq=5`, and its rows sit at `n_seq=0`. With `--n-seq N`
+(TensorRT only), CaseVPR instead sees the time span of the grouped methods at
+`n_seq=N`:
 
 ```bash
 for n in 5 10 15 30; do
@@ -242,8 +249,8 @@ done
 - **Outputs**: `casevpr_detections_nseqN.csv` and
   `pr_casevpr_seq2frame_nseqN.csv` / `.log`, with rows at `n_seq=N`.
   `--merge-into` replaces only the CaseVPR `seq2frame` rows at that `n_seq`.
-  `plot_jist_mixvpr_pr.py` draws them in the `n_seq=N` panel instead of the
-  `n_seq=0` curve, and warns if only some panels have them.
+  These rows still run CaseNet at every image, so `plot_jist_mixvpr_pr.py`
+  keeps them in the CSV but does not draw them in the grouped panels.
 - **Caches**: backbone tokens are cached in `descriptors/<dataset>.tokens`
   (14 x 768 float32 per image, about 375 MB for GRACO), so each `--n-seq` run
   reruns only the encoder.
@@ -260,11 +267,12 @@ reference frames and `tf_value`. GRACO ground-01..06, n_skip 5, FP16 backbone,
 | --- | --- | --- | --- | --- |
 | CaseVPR | 0.713 / 0.426 / 0.887 | 0.696 / 0.359 / 0.877 | 0.696 / 0.354 / 0.841 | 0.643 / 0.344 / 0.810 |
 
-#### One query per group (`--group-queries`)
+#### One network run and one query per group (`--group-queries`)
 
-With `--n-seq N`, CaseVPR still answers at every retained image, while the
-grouped methods answer once per group of `N`. `--group-queries` also matches
-that decision rate:
+With `--n-seq N` alone, CaseNet still runs at every retained image, and each
+run's window reaches up to `N - 1` images back. The grouped methods run once
+per group of `N`: JIST on 5 images inside the group, MixVPR and SALAD on its
+last image. `--group-queries` runs CaseVPR the same way:
 
 ```bash
 pixi run python python/eval_casevpr_seq2frame.py --implementation tensorrt \
@@ -272,20 +280,32 @@ pixi run python python/eval_casevpr_seq2frame.py --implementation tensorrt \
   --merge-into output/jist_mixvpr_pr/pr_sweep_results.csv
 ```
 
-- **Queries**: only the last image of each non-overlapping group of `N`
-  retained images is searched (frame `k * N + N - 1` of each dataset). These
-  are the groups `jist_mixvpr_recall_example` forms, and the query's window
-  covers exactly its group. The reported query frame is that last image, as
-  for JIST `last-frame` and `adaptseq-v2`.
-- **Everything else is unchanged.** The database is still every retained
-  image, as in CaseVPR. JIST's database is grouped too, one sequence of 5
-  frames per reference group, so this remains a difference. Queries are
-  independent, so on GRACO the matches are exactly the `--n-seq N`
-  every-image matches at those frames, for every `N`.
+- **Front-end** (`encodeGroups()`): the groups are those of
+  `jist_mixvpr_recall_example`, frames `[k * N, (k + 1) * N)` of each dataset,
+  with a trailing partial group dropped. CaseNet (backbone and encoder) runs
+  once per group, on the 5 images at the JIST offsets inside it. This gives 5
+  frame descriptors and one sequence descriptor. No other image is read, and no
+  cache is used.
+- **Database**: the back-end works in row space, 5 rows per group in time
+  order. Every row is a frame descriptor from its group's run. The group's
+  last row also holds the sequence descriptor, so retrieval sees one sequence
+  per group, as JIST does.
+- **Back-end**: `WindowedSeq2Frame` with consecutive offsets over those rows.
+  Each group is one query, and its 5 rows are the AdaptSeq-V2 columns. A
+  retrieved group's 5 rows are the start block. The neighbourhood is
+  upstream's `matching_kk` rows, because rows and columns are subsampled
+  alike. The reported query frame is the group's last image, as for JIST
+  `last-frame` and `adaptseq-v2`. CaseVPR's database limits (minimum size,
+  latest `3 * ds` sequences, intra time exclusion) are counted in rows.
+- **Check**: on GRACO, the number of CaseNet runs per dataset equals JIST's
+  group count for every `N` (1,740 / 868 / 578 / 287 runs for 8,708 retained
+  frames). An `strace` of a reduced run (2 datasets, `N=10`) shows that
+  exactly the images at offsets 0 2 5 7 9 of each group are opened, and no
+  image of the trailing partial group.
 - **Outputs**: evaluation mode `seq2frame-group`, files
   `*_nseqN_group.csv`. `--merge-into` replaces only the CaseVPR rows of the
   run's mode and `n_seq`. The plotter draws them as "CaseVPR (per group)" in
-  the `n_seq=N` panel, next to the every-image curve.
+  the `n_seq=N` panel.
 
 Recall counts a GT loop only if a detection lands within `--gt-sample-period`
 of it, so one query per group caps recall here exactly as it does for the
@@ -294,9 +314,138 @@ grouped methods. Same setup and metrics as above:
 | `all` scope | 5 | 10 | 15 | 30 |
 | --- | --- | --- | --- | --- |
 | CaseVPR, every image | 0.713 / 0.426 / 0.887 | 0.696 / 0.359 / 0.877 | 0.696 / 0.354 / 0.841 | 0.643 / 0.344 / 0.810 |
-| CaseVPR, per group | 0.684 / 0.385 / 0.851 | 0.579 / 0.246 / 0.636 | 0.445 / 0.174 / 0.415 | 0.270 / 0.041 / 0.205 |
+| CaseVPR, per group | 0.734 / 0.390 / 0.897 | 0.576 / 0.195 / 0.636 | 0.434 / 0.082 / 0.415 | 0.286 / 0.031 / 0.210 |
 | JIST `last-frame` | 0.766 / 0.533 / 0.979 | 0.618 / 0.338 / 0.749 | 0.463 / 0.267 / 0.456 | 0.214 / 0.082 / 0.190 |
 | JIST `frame-argmax` | 0.769 / 0.513 / 0.985 | 0.701 / 0.446 / 0.933 | 0.629 / 0.410 / 0.790 | 0.383 / 0.144 / 0.451 |
+
+### Network x matching strategy
+
+The grouped benchmark and CaseVPR differ both in the network (JIST vs CaseNet)
+and in how a match is decided:
+
+| | benchmark (`frame-argmax`) | CaseVPR seq2frame (`--group-queries`) |
+| --- | --- | --- |
+| candidates | every pair of groups whose sequence similarity reaches the threshold | top 5 reference groups per query; only the best becomes a detection |
+| frame match | argmax over the pair's 5 x 5 frame similarities | AdaptSeq-V2 path that starts in the pair and walks through the reference rows |
+| thresholded score | sequence cosine similarity | path score `1 - tf/5` |
+
+Both networks run once per group on the same 5 images, and both return a
+sequence descriptor and 5 frame descriptors, so each can run under either
+strategy:
+
+```bash
+# JIST under CaseVPR's per-group back-end: JIST,seq2frame-group rows
+pixi run python python/eval_casevpr_seq2frame.py --implementation tensorrt \
+  --dataset-root /data/graco --n-seq $n --group-queries --network jist \
+  --merge-into output/jist_mixvpr_pr/pr_sweep_results.csv
+
+# CaseNet in the benchmark's pipeline: CaseVPR,last-frame / frame-argmax / adaptseq-v2 rows
+pixi run -e casevpr python python/plot_jist_mixvpr_pr.py --dataset-root /data/graco \
+  --n-seq 5 10 15 30 --append --output-dir output/jist_mixvpr_pr \
+  --casevpr-backbone-engine onnx_model/trt/casevpr_322_backbone_fp16.engine \
+  --casevpr-encoder-engine onnx_model/trt/casevpr_322_encoder_fp32.engine
+```
+
+- `--network jist` loads `JIST_r18_512_seqgem_frames_fp16.engine` in
+  `casevpr_seq2frame_example` in place of CaseNet. Everything after
+  `encodeGroups()` is unchanged.
+- `jist_mixvpr_recall_example --casevpr-backbone-engine ... --casevpr-encoder-engine ...`
+  runs CaseNet once per group on JIST's images and passes its descriptors through
+  the same `retrieveMethod`, `retrieveFrameRefinedJist` and
+  `retrieveAdaptSeqRefinedJist` as JIST. The sequence-score sweep defaults to
+  0.4-0.99 (`--pr-casevpr-threshold-min/max`), as for JIST. On GRACO,
+  precision is 1 above about 0.88, and recall stops growing below about 0.4.
+  This is PR-sweep only (`--pr-curve-csv`, `n_seq > 0`), with geometric
+  verification when the sweep enables it.
+- `plot_jist_mixvpr_pr.py` also writes `pr_curves_strategies[_<scope>].png/.pdf`
+  with the four cells (colour = network, dashed = seq2frame) whenever their rows
+  are in the CSV. In the rerun sweep, the JIST, MixVPR and SALAD rows were
+  identical to the previous run.
+
+GRACO ground-01..06, n_skip 5, `all` scope (best F1 / recall at P >= 95% /
+max recall):
+
+| network, strategy | 5 | 10 | 15 | 30 |
+| --- | --- | --- | --- | --- |
+| JIST, frame-argmax | 0.769 / 0.513 / 0.985 | 0.701 / 0.446 / 0.933 | 0.629 / 0.410 / 0.790 | 0.383 / 0.144 / 0.451 |
+| JIST, seq2frame | 0.763 / 0.446 / 0.892 | 0.660 / 0.338 / 0.697 | 0.491 / 0.256 / 0.441 | 0.271 / 0.113 / 0.210 |
+| CaseVPR, frame-argmax | 0.727 / 0.554 / 0.979 | 0.653 / 0.410 / 0.923 | 0.576 / 0.349 / 0.769 | 0.404 / 0.185 / 0.446 |
+| CaseVPR, seq2frame | 0.734 / 0.390 / 0.897 | 0.576 / 0.195 / 0.636 | 0.434 / 0.082 / 0.415 | 0.286 / 0.031 / 0.210 |
+
+For each network, the benchmark's strategy is ahead at every `n_seq`, mostly
+on recall, and the gap grows with `n_seq`. The next section explains the gap.
+With the strategy fixed, the network matters less, and its effect is mixed:
+JIST has the higher best F1 at `n_seq` <= 15, while CaseNet has the higher
+recall at 95% precision at `n_seq` 5 and 30.
+
+#### Why seq2frame scores lower: the decision rule, not the frames
+
+seq2frame does not look through the database for a better frame match than the
+pair. Its AdaptSeq-V2 path starts at the cheapest cell of the retrieved group x
+query block, which is the `frame-argmax` cell. The path then walks forward
+through the reference rows, at most `matching_kk` = 4 rows per query frame, and
+reports the row it reaches at the query's last frame. Rows outside the pair are
+reached only by that walk. The benchmark's `adaptseq-v2` makes the same walk
+from the same cell. What differs is the decision rule: seq2frame keeps one
+candidate per query and thresholds the path score `1 - tf/5`, while the
+benchmark keeps every pair whose sequence similarity is above the threshold.
+
+`--decision-variants` (with `--group-queries`) splits that rule.
+`casevpr_seq2frame_example --all-candidates` writes all `matching_k` = 5
+candidates of each query, with their frames, path score, sequence similarity
+and the reported one (`casevpr_candidates*.csv`). The driver scores four
+selections from that one run, without merging: the reported candidate or all 5,
+each ranked by the path score or by the sequence similarity. Each candidate keeps
+its frames.
+
+```bash
+pixi run python python/eval_casevpr_seq2frame.py --implementation tensorrt \
+  --dataset-root /data/graco --n-seq $n --group-queries --network jist --decision-variants
+```
+
+- The reported candidate ranked by the path score reproduces
+  `seq2frame-group` exactly.
+- Frame check at `n_seq` 10: `jist_mixvpr_recall_example --pr-detections-csv`
+  writes the benchmark's detections at its lowest threshold, with the last
+  images of both groups. All 14,615 JIST candidates and the 5,576 CaseNet
+  candidates with sequence similarity >= 0.4 (the rest are below the
+  benchmark's lowest threshold) report the same reference and query frames as
+  the benchmark's `adaptseq-v2` for that pair. About 20% of those reference
+  frames lie after the retrieved group.
+
+`all` scope (best F1 / recall at P >= 95% / max recall):
+
+| network | candidates, score | 5 | 10 | 15 | 30 |
+| --- | --- | --- | --- | --- | --- |
+| JIST | reported, path (`seq2frame-group`) | 0.763 / 0.446 / 0.892 | 0.660 / 0.338 / 0.697 | 0.491 / 0.256 / 0.441 | 0.271 / 0.113 / 0.210 |
+| JIST | reported, sequence | 0.770 / 0.544 / 0.892 | 0.656 / 0.492 / 0.697 | 0.463 / 0.236 / 0.441 | 0.268 / 0.082 / 0.210 |
+| JIST | all 5, path | 0.753 / 0.462 / 0.944 | 0.639 / 0.349 / 0.744 | 0.496 / 0.205 / 0.467 | 0.280 / 0.082 / 0.226 |
+| JIST | all 5, sequence | 0.784 / 0.574 / 0.944 | 0.671 / 0.462 / 0.744 | 0.487 / 0.297 / 0.467 | 0.281 / 0.103 / 0.226 |
+| JIST | benchmark `adaptseq-v2` | 0.774 / 0.533 / 0.979 | 0.661 / 0.503 / 0.754 | 0.496 / 0.318 / 0.487 | 0.258 / 0.082 / 0.226 |
+| JIST | benchmark `frame-argmax` | 0.769 / 0.513 / 0.985 | 0.701 / 0.446 / 0.933 | 0.629 / 0.410 / 0.790 | 0.383 / 0.144 / 0.451 |
+| CaseNet | reported, path (`seq2frame-group`) | 0.734 / 0.390 / 0.897 | 0.576 / 0.195 / 0.636 | 0.434 / 0.082 / 0.415 | 0.286 / 0.031 / 0.210 |
+| CaseNet | reported, sequence | 0.771 / 0.472 / 0.897 | 0.624 / 0.318 / 0.636 | 0.464 / 0.205 / 0.415 | 0.290 / 0.010 / 0.210 |
+| CaseNet | all 5, path | 0.711 / 0.415 / 0.954 | 0.584 / 0.195 / 0.718 | 0.458 / 0.092 / 0.477 | 0.287 / 0.031 / 0.226 |
+| CaseNet | all 5, sequence | 0.748 / 0.503 / 0.954 | 0.616 / 0.338 / 0.718 | 0.472 / 0.267 / 0.477 | 0.294 / 0.010 / 0.226 |
+| CaseNet | benchmark `adaptseq-v2` | 0.732 / 0.574 / 0.974 | 0.603 / 0.379 / 0.728 | 0.471 / 0.267 / 0.482 | 0.291 / 0.062 / 0.231 |
+| CaseNet | benchmark `frame-argmax` | 0.727 / 0.554 / 0.979 | 0.653 / 0.410 / 0.923 | 0.576 / 0.349 / 0.769 | 0.404 / 0.185 / 0.446 |
+
+- **Score:** ranking by sequence similarity instead of the path score raises
+  recall at 95% precision at `n_seq` 5-15 (JIST at 10: 0.338 to 0.492; CaseNet:
+  0.195 to 0.318). The detections are the same, so max recall does not change.
+  At `n_seq` 30, recall at 95% precision rests on a few loops and moves both ways.
+- **One candidate per query:** keeping all 5 raises max recall (JIST at 10:
+  0.697 to 0.744; CaseNet: 0.636 to 0.718). When the path score picks a wrong
+  candidate, the right one can still count.
+- **Both changes:** with both, seq2frame is within the noise of the
+  benchmark's `adaptseq-v2`, the same frames under the benchmark's rule. The
+  only remaining difference is the top-5 limit against every pair above the
+  threshold.
+- **Reported frame:** the rest of the gap to `frame-argmax`, mostly max recall
+  at larger `n_seq`, comes from reporting the walk's end at the query's last
+  image. `frame-argmax` reports the best-matching query frame anywhere in the
+  group, and a ground-truth loop counts only when a detection lands within 1 s
+  of it.
 
 ### Parity with the official implementation (GRACO ground-01..06, n_skip 5)
 

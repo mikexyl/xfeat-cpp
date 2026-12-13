@@ -84,6 +84,22 @@ if(TENSORRT_AVAILABLE)
     )
     install(TARGETS casevpr_seq2frame_example DESTINATION bin)
 
+    add_executable(lcd_pnp_verification_example lcd_pnp_verification_example.cpp)
+    target_link_libraries(lcd_pnp_verification_example
+        PRIVATE
+        ${PROJECT_NAME}
+        Boost::program_options
+    )
+    # OpenGV (optional, e.g. -Dopengv_DIR=<prefix>/lib/cmake/opengv-1.0) gives the exact RANSAC
+    # of SB-SLAM's loop closure; without it the example falls back to OpenCV.
+    find_package(opengv QUIET)
+    if(opengv_FOUND)
+        target_link_libraries(lcd_pnp_verification_example PRIVATE opengv)
+        target_compile_definitions(lcd_pnp_verification_example PRIVATE HAVE_OPENGV)
+        message(STATUS "lcd_pnp_verification_example: using OpenGV")
+    endif()
+    install(TARGETS lcd_pnp_verification_example DESTINATION bin)
+
     add_executable(mono_depth_example mono_depth_example.cpp)
     target_link_libraries(mono_depth_example
         PRIVATE

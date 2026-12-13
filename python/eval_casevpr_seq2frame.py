@@ -44,18 +44,31 @@ It needs neither PyTorch nor the CaseVPR checkout:
 --n-seq N (tensorrt only) spreads CaseNet's 5-frame window over the last N
 retained images with the JIST frame offsets of jist_mixvpr_recall_example, so
 CaseVPR sees the same time span as the grouped methods at n_seq = N. Every
-retained image is still a query. The rows are written at n_seq = N, where the
-plotter draws them in place of the n_seq = 0 curve:
+retained image is still a query. The rows are written at n_seq = N; since they
+run CaseNet at every image, the plotter does not draw them in its grouped panels:
 
     for n in 5 10 15 30; do
       pixi run python python/eval_casevpr_seq2frame.py --implementation tensorrt --n-seq $n \
         --merge-into output/jist_mixvpr_pr/pr_sweep_results.csv
     done
 
---group-queries (with --n-seq N) also matches the grouped methods' decision rate:
-only the last image of each non-overlapping group of N retained images is a
-query, one decision per group. Those rows use evaluation mode seq2frame-group,
-so they sit next to the every-image seq2frame rows at the same n_seq.
+--group-queries (with --n-seq N) runs CaseVPR the way the grouped methods run:
+CaseNet runs once per non-overlapping group of N retained images, on the 5
+images at the JIST offsets inside the group, the database holds those groups,
+and each group is one query. Those rows use evaluation mode seq2frame-group, so
+they sit next to the every-image seq2frame rows at the same n_seq.
+
+--network jist (with --group-queries) runs the same per-group back-end on JIST's
+sequence and frame descriptors, so JIST is evaluated under CaseVPR's matching
+strategy; the rows are JIST,seq2frame-group.
+
+--decision-variants (with --group-queries) splits seq2frame's decision rule. One
+back-end run writes every retrieved candidate of each query
+(casevpr_candidates*.csv), and four detection sets are scored from it, without
+merging: the reported best candidate or all matching_k candidates, ranked by the
+path score (1 - tf/ds) or by the retrieved sequence similarity. The frames of
+each candidate are unchanged. Modes: seq2frame-group (best, path),
+seq2frame-group-seqscore, seq2frame-group-all and seq2frame-group-all-seqscore.
 
 Both implementations write method CaseVPR and mode seq2frame, so --merge-into
 replaces the CaseVPR rows of the run's mode at the run's n_seq with whichever
@@ -136,6 +149,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--positive-yaw-degrees", type=float, default=30.0)
     parser.add_argument("--min-time-separation", type=float, default=30.0)
     parser.add_argument("--gt-sample-period", type=float, default=1.0)
+    parser.add_argument(
+        "--recall-tolerance",
+        type=float,
+        default=0.0,
+        help="seconds a detection may lie from a GT loop at both endpoints and still credit it; "
+        "0 = --gt-sample-period (the paper's SLAM evaluation uses 5)",
+    )
     parser.add_argument("--temporal-match-tolerance", type=float, default=5.0)
     parser.add_argument("--threshold-count", type=int, default=40)
     parser.add_argument(
@@ -161,8 +181,33 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--group-queries",
         action="store_true",
-        help="with --n-seq: query only the last image of each non-overlapping group of n_seq images "
-        "(evaluation mode seq2frame-group)",
+        help="with --n-seq: run CaseNet once per non-overlapping group of n_seq images (5 images inside it) "
+        "and query once per group (evaluation mode seq2frame-group)",
+    )
+    parser.add_argument(
+        "--decision-variants",
+        action="store_true",
+        help="with --group-queries: score seq2frame's best or all candidates, ranked by path score or sequence "
+        "similarity (four PR CSVs, not merged)",
+    )
+    parser.add_argument(
+        "--report-pair",
+        choices=("last", "path-best"),
+        default="last",
+        help="tensorrt with --n-seq: last = CaseVPR's pair at the query's last frame; path-best = the AdaptSeq-V2 "
+        "path's pair with the smallest cosine distance, so both ends can move (mode suffix -path-best)",
+    )
+    parser.add_argument(
+        "--network",
+        choices=("casevpr", "jist"),
+        default="casevpr",
+        help="tensorrt with --group-queries: jist runs the per-group back-end on JIST descriptors (method JIST)",
+    )
+    parser.add_argument(
+        "--jist-engine",
+        type=Path,
+        default=Path("onnx_model/trt/JIST_r18_512_seqgem_frames_fp16.engine"),
+        help="--network jist: JIST engine with a frame_descriptors output",
     )
     parser.add_argument("--casevpr-root", type=Path, default=Path("thirdparty/CaseVPR"))
     parser.add_argument("--checkpoint", type=Path, default=Path("onnx_model/casevpr_322.pth"))
@@ -217,6 +262,8 @@ def parse_args() -> argparse.Namespace:
     args = parser.parse_args()
     if args.n_skip <= 0 or args.threshold_count < 2 or args.max_frames < 0:
         parser.error("--n-skip and --threshold-count must be positive and --max-frames non-negative")
+    if args.recall_tolerance < 0.0:
+        parser.error("--recall-tolerance must be non-negative")
     if len(set(args.datasets)) != len(args.datasets):
         parser.error("--datasets must be unique")
     if args.implementation == "tensorrt" and args.recompute_reference:
@@ -225,6 +272,12 @@ def parse_args() -> argparse.Namespace:
         parser.error("--n-seq needs --implementation tensorrt and must be 0 or at least 5 (the CaseNet window)")
     if args.group_queries and args.n_seq == 0:
         parser.error("--group-queries needs --n-seq")
+    if args.report_pair != "last" and (args.implementation != "tensorrt" or args.n_seq == 0):
+        parser.error("--report-pair path-best needs --implementation tensorrt and --n-seq")
+    if args.network == "jist" and not args.group_queries:
+        parser.error("--network jist needs --implementation tensorrt and --group-queries")
+    if args.decision_variants and (not args.group_queries or args.merge_into):
+        parser.error("--decision-variants needs --group-queries and does not merge")
     if args.output_dir is None:
         suffix = "_trt" if args.implementation == "tensorrt" else ""
         args.output_dir = Path(f"output/casevpr_seq2frame{suffix}")
@@ -739,6 +792,10 @@ def run_tensorrt_detection(args: argparse.Namespace, detections_path: Path, outp
         command.append("--skip-unposed-images")
     if args.group_queries:
         command.append("--group-queries")
+    if args.decision_variants:
+        command.append("--all-candidates")
+    command.extend(["--network", args.network, "--jist-engine", str(project_path(args.jist_engine))])
+    command.extend(["--report-pair", args.report_pair])
     process = subprocess.run(command, cwd=PROJECT_ROOT, check=False)
     if process.returncode != 0:
         raise RuntimeError(f"{executable.name} failed with exit code {process.returncode}")
@@ -746,16 +803,30 @@ def run_tensorrt_detection(args: argparse.Namespace, detections_path: Path, outp
 
 def file_suffix(args: argparse.Namespace) -> str:
     suffix = f"_nseq{args.n_seq}" if args.n_seq else ""
-    return suffix + ("_group" if args.group_queries else "")
+    return (suffix + ("_group" if args.group_queries else "") + ("_jist" if args.network == "jist" else "")
+            + ("_pathbest" if args.report_pair == "path-best" else ""))
+
+
+def method_name(args: argparse.Namespace) -> str:
+    return "JIST" if args.network == "jist" else "CaseVPR"
 
 
 def evaluation_mode(args: argparse.Namespace) -> str:
-    return "seq2frame-group" if args.group_queries else "seq2frame"
+    mode = "seq2frame-group" if args.group_queries else "seq2frame"
+    return mode + ("-path-best" if args.report_pair == "path-best" else "")
 
 
-def score_detections(args: argparse.Namespace, detections_path: Path, output_dir: Path) -> Path:
-    pr_path = output_dir / f"pr_casevpr_seq2frame{file_suffix(args)}.csv"
-    log_path = output_dir / f"pr_casevpr_seq2frame{file_suffix(args)}.log"
+def score_detections(
+    args: argparse.Namespace,
+    detections_path: Path,
+    output_dir: Path,
+    mode: str | None = None,
+    suffix: str | None = None,
+) -> Path:
+    mode = mode or evaluation_mode(args)
+    suffix = file_suffix(args) if suffix is None else suffix
+    pr_path = output_dir / f"pr_casevpr_seq2frame{suffix}.csv"
+    log_path = output_dir / f"pr_casevpr_seq2frame{suffix}.log"
     command = [
         str(project_path(args.executable)),
         "--dataset-root",
@@ -775,6 +846,8 @@ def score_detections(args: argparse.Namespace, detections_path: Path, output_dir
         str(args.min_time_separation),
         "--gt-sample-period",
         str(args.gt_sample_period),
+        "--recall-tolerance",
+        str(args.recall_tolerance),
         "--temporal-match-tolerance",
         str(args.temporal_match_tolerance),
         "--pose-max-dt",
@@ -784,9 +857,9 @@ def score_detections(args: argparse.Namespace, detections_path: Path, output_dir
         "--external-detections-csv",
         str(detections_path),
         "--external-method",
-        "CaseVPR",
+        method_name(args),
         "--external-evaluation-mode",
-        evaluation_mode(args),
+        mode,
         "--pr-curve-csv",
         str(pr_path),
         "--gt-loops-csv",
@@ -800,7 +873,7 @@ def score_detections(args: argparse.Namespace, detections_path: Path, output_dir
     return pr_path
 
 
-def merge(pr_path: Path, consolidated: Path, ground_truth: Path, n_seq: int, mode: str) -> None:
+def merge(pr_path: Path, consolidated: Path, ground_truth: Path, n_seq: int, method: str, mode: str) -> None:
     # The consolidated sweep keeps the GT loops it was scored against next to
     # it; equal denominators alone would not prove the same GT set.
     sweep_ground_truth = consolidated.parent / "ground_truth_loops.csv"
@@ -817,7 +890,7 @@ def merge(pr_path: Path, consolidated: Path, ground_truth: Path, n_seq: int, mod
         rows = [
             row
             for row in reader
-            if (row["method"], int(row["n_seq"]), row["evaluation_mode"]) != ("CaseVPR", n_seq, mode)
+            if (row["method"], int(row["n_seq"]), row["evaluation_mode"]) != (method, n_seq, mode)
         ]
     if fieldnames != list(new_rows[0]):
         raise RuntimeError(
@@ -845,13 +918,13 @@ def merge(pr_path: Path, consolidated: Path, ground_truth: Path, n_seq: int, mod
         writer.writeheader()
         writer.writerows(rows)
     os.replace(temporary, consolidated)
-    print(f"Merged {len(new_rows)} CaseVPR {mode} rows (n_seq={n_seq}) into {consolidated}", flush=True)
+    print(f"Merged {len(new_rows)} {method} {mode} rows (n_seq={n_seq}) into {consolidated}", flush=True)
 
 
-def summarize(pr_path: Path, n_seq: int, mode: str) -> None:
+def summarize(pr_path: Path, n_seq: int, method: str, mode: str) -> None:
     with pr_path.open(newline="", encoding="utf-8") as source:
         rows = list(csv.DictReader(source))
-    print(f"\nCaseVPR {mode} summary (n_seq={n_seq})")
+    print(f"\n{method} {mode} summary (n_seq={n_seq})")
     for scope in ("all", "intra", "inter"):
         scoped = [row for row in rows if row["evaluation_scope"] == scope]
         f1 = [float(row["f1"]) for row in scoped if math.isfinite(float(row["f1"]))]
@@ -868,6 +941,52 @@ def summarize(pr_path: Path, n_seq: int, mode: str) -> None:
         )
 
 
+# --decision-variants: (candidates kept, score ranked by, mode and file suffix).
+DECISION_VARIANTS = (
+    ("best", "path", ""),
+    ("best", "sequence", "-seqscore"),
+    ("all", "path", "-all"),
+    ("all", "sequence", "-all-seqscore"),
+)
+
+
+def derive_variant(candidates_path: Path, detections_path: Path, keep: str, score: str) -> int:
+    """Write one decision variant of a --all-candidates CSV as a plain detections CSV."""
+    columns = ["database", "first_dataset", "second_dataset", "first_image", "second_image", "tf_value", "score"]
+    count = 0
+    with candidates_path.open(newline="", encoding="utf-8") as source, detections_path.open(
+        "w", newline="", encoding="utf-8"
+    ) as destination:
+        writer = csv.writer(destination, lineterminator="\n")
+        writer.writerow(columns)
+        for row in csv.DictReader(source):
+            if keep == "best" and row["best"] != "1":
+                continue
+            values = [row[column] for column in columns]
+            if score == "sequence":
+                values[-1] = row["sequence_similarity"]
+            writer.writerow(values)
+            count += 1
+    return count
+
+
+def run_decision_variants(args: argparse.Namespace, output_dir: Path) -> None:
+    candidates_path = output_dir / f"casevpr_candidates{file_suffix(args)}.csv"
+    if args.score_only:
+        if not candidates_path.is_file():
+            raise SystemExit(f"--score-only needs {candidates_path}")
+    else:
+        run_tensorrt_detection(args, candidates_path, output_dir)
+    for keep, score, mode_suffix in DECISION_VARIANTS:
+        mode = evaluation_mode(args) + mode_suffix
+        suffix = file_suffix(args) + mode_suffix.replace("-", "_")
+        detections_path = output_dir / f"casevpr_detections{suffix}.csv"
+        count = derive_variant(candidates_path, detections_path, keep, score)
+        print(f"{mode}: {count} detections ({keep} candidates, {score} score)", flush=True)
+        pr_path = score_detections(args, detections_path, output_dir, mode=mode, suffix=suffix)
+        summarize(pr_path, args.n_seq, method_name(args), mode)
+
+
 def main() -> None:
     args = parse_args()
     args.dataset_root = args.dataset_root.resolve()
@@ -876,6 +995,9 @@ def main() -> None:
     detections_path = output_dir / f"casevpr_detections{file_suffix(args)}.csv"
     if not project_path(args.executable).is_file():
         raise SystemExit(f"Benchmark executable not found: {project_path(args.executable)}")
+    if args.decision_variants:
+        run_decision_variants(args, output_dir)
+        return
 
     if args.score_only:
         if not detections_path.is_file():
@@ -885,12 +1007,19 @@ def main() -> None:
     else:
         run_detection(args, detections_path)
     pr_path = score_detections(args, detections_path, output_dir)
-    summarize(pr_path, args.n_seq, evaluation_mode(args))
+    summarize(pr_path, args.n_seq, method_name(args), evaluation_mode(args))
     if args.merge_into:
         consolidated = project_path(args.merge_into)
         backup = consolidated.with_suffix(consolidated.suffix + ".bak")
         shutil.copyfile(consolidated, backup)
-        merge(pr_path, consolidated, output_dir / "ground_truth_loops.csv", args.n_seq, evaluation_mode(args))
+        merge(
+            pr_path,
+            consolidated,
+            output_dir / "ground_truth_loops.csv",
+            args.n_seq,
+            method_name(args),
+            evaluation_mode(args),
+        )
 
 
 if __name__ == "__main__":
