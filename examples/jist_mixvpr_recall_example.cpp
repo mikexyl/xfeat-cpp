@@ -605,6 +605,29 @@ FramePair selectArgmaxFramePair(const std::vector<double>& similarities, size_t 
   return {flat_index / frame_count, flat_index % frame_count};
 }
 
+// Same-robot pairs: rule out the image pairs closer in time than the same-run
+// exclusion, so that the argmax never reports a pair the ground truth excludes.
+// The pair of last frames always remains, because the sequences themselves passed
+// the exclusion. similarities[i * T + j] pairs image offsets[i] of `first` with
+// image offsets[j] of `second`.
+void excludeSameRunFramePairs(std::vector<double>& similarities,
+                              const Sequence& first,
+                              const Sequence& second,
+                              const std::vector<size_t>& offsets,
+                              double min_time_separation) {
+  if (first.dataset_index != second.dataset_index) {
+    return;
+  }
+  const size_t frame_count = offsets.size();
+  for (size_t i = 0; i < frame_count; ++i) {
+    for (size_t j = 0; j < frame_count; ++j) {
+      if (std::abs(second.frame_timestamps[offsets[j]] - first.frame_timestamps[offsets[i]]) < min_time_separation) {
+        similarities[i * frame_count + j] = -std::numeric_limits<double>::infinity();
+      }
+    }
+  }
+}
+
 // One refined JIST match: the image reported in each sequence, given as the
 // index of the sequence that holds it and its offset in that sequence's images.
 struct RefinedFramePair {
@@ -702,6 +725,7 @@ RetrievalResult retrieveFrameRefinedJist(const cv::Mat& sequence_descriptors,
             frame_descriptors.row(first_row).dot(frame_descriptors.row(second_row));
       }
     }
+    excludeSameRunFramePairs(similarities, sequences[first], sequences[second], frame_offsets, min_time_separation);
     const FramePair selected = selectArgmaxFramePair(similarities, jist_input_frames);
     return RefinedFramePair{first, frame_offsets[selected.first], second, frame_offsets[selected.second]};
   };
@@ -855,7 +879,9 @@ void writeJistRefinementCandidatesCsv(const fs::path& output_path,
                                       double threshold,
                                       double positive_distance,
                                       double positive_yaw_difference,
-                                      double min_time_separation) {
+                                      double min_time_separation,
+                                      const CandidateRule& rule,
+                                      bool rank_before_exclusion) {
   if (output_path.empty()) {
     return;
   }
@@ -873,63 +899,92 @@ void writeJistRefinementCandidatesCsv(const fs::path& output_path,
             "refined_distance_m,last_yaw_degrees,refined_yaw_degrees,first_selected_input_frame,"
             "second_selected_input_frame,first_selected_offset,second_selected_offset,last_first_timestamp,"
             "last_second_timestamp,refined_first_timestamp,refined_second_timestamp,last_first_image,"
-            "last_second_image,refined_first_image,refined_second_image\n";
+            "last_second_image,refined_first_image,refined_second_image,middle_first_image,middle_second_image,"
+            "middle_positive,rank2_first_image,rank2_second_image,rank2_positive,rank2_frame_score\n";
 
-  for (int first = 0; first < sequence_descriptors.rows; ++first) {
-    for (int second = first + 1; second < sequence_descriptors.rows; ++second) {
-      const Sequence& first_sequence = sequences[static_cast<size_t>(first)];
-      const Sequence& second_sequence = sequences[static_cast<size_t>(second)];
-      if (first_sequence.dataset_index == second_sequence.dataset_index &&
-          second_sequence.timestamp - first_sequence.timestamp < min_time_separation) {
-        continue;
+  const auto matches = keepBestMatchPerRobot(retrieveMethod(sequence_descriptors,
+                                                            sequences,
+                                                            threshold,
+                                                            positive_distance,
+                                                            positive_yaw_difference,
+                                                            min_time_separation),
+                                            rule);
+  const size_t middle = frame_offsets[jist_input_frames / 2];
+  for (const auto& match : matches.detections) {
+    const size_t first = match.first_sequence;
+    const size_t second = match.second_sequence;
+    const auto& first_sequence = sequences[first];
+    const auto& second_sequence = sequences[second];
+    const double sequence_score = match.retrieval_score;
+    std::vector<double> similarities(jist_input_frames * jist_input_frames);
+    for (size_t first_frame = 0; first_frame < jist_input_frames; ++first_frame) {
+      const int first_row = first * static_cast<int>(jist_input_frames) + static_cast<int>(first_frame);
+      for (size_t second_frame = 0; second_frame < jist_input_frames; ++second_frame) {
+        const int second_row = second * static_cast<int>(jist_input_frames) + static_cast<int>(second_frame);
+        similarities[first_frame * jist_input_frames + second_frame] =
+            frame_descriptors.row(first_row).dot(frame_descriptors.row(second_row));
       }
-
-      const double sequence_score = sequence_descriptors.row(first).dot(sequence_descriptors.row(second));
-      if (sequence_score < threshold) {
-        continue;
-      }
-
-      std::vector<double> similarities(jist_input_frames * jist_input_frames);
-      for (size_t first_frame = 0; first_frame < jist_input_frames; ++first_frame) {
-        const int first_row = first * static_cast<int>(jist_input_frames) + static_cast<int>(first_frame);
-        for (size_t second_frame = 0; second_frame < jist_input_frames; ++second_frame) {
-          const int second_row = second * static_cast<int>(jist_input_frames) + static_cast<int>(second_frame);
-          similarities[first_frame * jist_input_frames + second_frame] =
-              frame_descriptors.row(first_row).dot(frame_descriptors.row(second_row));
-        }
-      }
-
-      const FramePair selected = selectArgmaxFramePair(similarities, jist_input_frames);
-      const size_t first_offset = frame_offsets[selected.first];
-      const size_t second_offset = frame_offsets[selected.second];
-      const Pose& refined_first_pose = first_sequence.frame_poses[first_offset];
-      const Pose& refined_second_pose = second_sequence.frame_poses[second_offset];
-      const double last_distance = translationDistance(first_sequence.pose, second_sequence.pose);
-      const double refined_distance = translationDistance(refined_first_pose, refined_second_pose);
-      const double last_yaw = yawDifference(first_sequence.pose, second_sequence.pose);
-      const double refined_yaw = yawDifference(refined_first_pose, refined_second_pose);
-      const bool last_positive = last_distance <= positive_distance && last_yaw <= positive_yaw_difference;
-      const bool refined_temporally_eligible =
-          first_sequence.dataset_index != second_sequence.dataset_index ||
-          second_sequence.frame_timestamps[second_offset] - first_sequence.frame_timestamps[first_offset] >=
-              min_time_separation;
-      const bool refined_positive = refined_temporally_eligible && refined_distance <= positive_distance &&
-                                    refined_yaw <= positive_yaw_difference;
-      const double last_frame_score = similarities.back();
-      const double refined_frame_score = similarities[selected.first * jist_input_frames + selected.second];
-
-      output << first << ',' << second << ',' << datasets[first_sequence.dataset_index].name << ','
-             << datasets[second_sequence.dataset_index].name << ',' << std::setprecision(9) << sequence_score << ','
-             << last_frame_score << ',' << refined_frame_score << ',' << refined_frame_score - last_frame_score << ','
-             << static_cast<int>(last_positive) << ',' << static_cast<int>(refined_positive) << ',' << last_distance
-             << ',' << refined_distance << ',' << last_yaw * 180.0 / std::acos(-1.0) << ','
-             << refined_yaw * 180.0 / std::acos(-1.0) << ',' << selected.first << ',' << selected.second << ','
-             << first_offset << ',' << second_offset << ',' << first_sequence.timestamp << ','
-             << second_sequence.timestamp << ',' << first_sequence.frame_timestamps[first_offset] << ','
-             << second_sequence.frame_timestamps[second_offset] << ',' << first_sequence.images.back().string() << ','
-             << second_sequence.images.back().string() << ',' << first_sequence.images[first_offset].string() << ','
-             << second_sequence.images[second_offset].string() << '\n';
     }
+
+    // The last-frame score below is read before the exclusion; the pair of last
+    // frames is never excluded.
+    const double last_frame_score = similarities.back();
+    // Reproduce the paper's PR sweep on request. In both modes a same-robot
+    // detection within the time exclusion still counts as a false positive.
+    if (!rank_before_exclusion) {
+      excludeSameRunFramePairs(similarities, first_sequence, second_sequence, frame_offsets, min_time_separation);
+    }
+    const FramePair selected = selectArgmaxFramePair(similarities, jist_input_frames);
+    const size_t first_offset = frame_offsets[selected.first];
+    const size_t second_offset = frame_offsets[selected.second];
+    const Pose& refined_first_pose = first_sequence.frame_poses[first_offset];
+    const Pose& refined_second_pose = second_sequence.frame_poses[second_offset];
+    const double last_distance = translationDistance(first_sequence.pose, second_sequence.pose);
+    const double refined_distance = translationDistance(refined_first_pose, refined_second_pose);
+    const double last_yaw = yawDifference(first_sequence.pose, second_sequence.pose);
+    const double refined_yaw = yawDifference(refined_first_pose, refined_second_pose);
+    const bool last_positive = last_distance <= positive_distance && last_yaw <= positive_yaw_difference;
+    const bool refined_temporally_eligible =
+        first_sequence.dataset_index != second_sequence.dataset_index ||
+        second_sequence.frame_timestamps[second_offset] - first_sequence.frame_timestamps[first_offset] >=
+            min_time_separation;
+    const bool refined_positive = refined_temporally_eligible && refined_distance <= positive_distance &&
+                                  refined_yaw <= positive_yaw_difference;
+    const double refined_frame_score = similarities[selected.first * jist_input_frames + selected.second];
+
+    // Remove only the winning cell. The runner-up may reuse one image.
+    similarities[selected.first * jist_input_frames + selected.second] = -std::numeric_limits<double>::infinity();
+    const auto runner_up = selectArgmaxFramePair(similarities, jist_input_frames);
+    const double rank2_score = similarities[runner_up.first * jist_input_frames + runner_up.second];
+    const auto positive = [&](size_t a, size_t b) {
+      return (first_sequence.dataset_index != second_sequence.dataset_index ||
+              second_sequence.frame_timestamps[b] - first_sequence.frame_timestamps[a] >= min_time_separation) &&
+             translationDistance(first_sequence.frame_poses[a], second_sequence.frame_poses[b]) <= positive_distance &&
+             yawDifference(first_sequence.frame_poses[a], second_sequence.frame_poses[b]) <= positive_yaw_difference;
+    };
+
+    output << first << ',' << second << ',' << datasets[first_sequence.dataset_index].name << ','
+           << datasets[second_sequence.dataset_index].name << ',' << std::setprecision(9) << sequence_score << ','
+           << last_frame_score << ',' << refined_frame_score << ',' << refined_frame_score - last_frame_score << ','
+           << static_cast<int>(last_positive) << ',' << static_cast<int>(refined_positive) << ',' << last_distance
+           << ',' << refined_distance << ',' << last_yaw * 180.0 / std::acos(-1.0) << ','
+           << refined_yaw * 180.0 / std::acos(-1.0) << ',' << selected.first << ',' << selected.second << ','
+           << first_offset << ',' << second_offset << ',' << first_sequence.timestamp << ','
+           << second_sequence.timestamp << ',' << first_sequence.frame_timestamps[first_offset] << ','
+           << second_sequence.frame_timestamps[second_offset] << ',' << first_sequence.images.back().string() << ','
+           << second_sequence.images.back().string() << ',' << first_sequence.images[first_offset].string() << ','
+           << second_sequence.images[second_offset].string() << ','
+           << first_sequence.images[middle].string() << ',' << second_sequence.images[middle].string() << ','
+           << positive(middle, middle) << ',';
+    if (std::isfinite(rank2_score)) {
+      const size_t a = frame_offsets[runner_up.first];
+      const size_t b = frame_offsets[runner_up.second];
+      output << first_sequence.images[a].string() << ',' << second_sequence.images[b].string() << ','
+             << positive(a, b) << ',' << rank2_score;
+    } else {
+      output << ",,,";
+    }
+    output << '\n';
   }
 }
 
@@ -1621,6 +1676,7 @@ int main(int argc, char** argv) {
   bool pr_best_match_per_robot = false;
   bool pr_causal = false;
   fs::path jist_refinement_candidates_csv;
+  bool rank_before_exclusion = false;
   size_t pr_threshold_count = 40;
   double pr_jist_threshold_minimum = 0.4;
   double pr_jist_threshold_maximum = 0.99;
@@ -1750,9 +1806,13 @@ int main(int argc, char** argv) {
       "pr-detections-csv",
       po::value<fs::path>(&pr_detections_csv),
       "With --pr-curve-csv: also write the unverified JIST, MixVPR (and CaseVPR) detections at the lowest PR threshold, "
-      "with their groups and selected frames (at --n-seq 0, the framewise MixVPR detections)")("jist-refinement-candidates-csv",
-                                               po::value<fs::path>(&jist_refinement_candidates_csv),
-                                               "Write per-retrieval last-frame versus argmax-frame JIST diagnostics")(
+      "with their groups and selected frames (at --n-seq 0, the framewise MixVPR detections)")(
+      "jist-refinement-candidates-csv",
+      po::value<fs::path>(&jist_refinement_candidates_csv),
+      "Write last, middle and top two JIST frame pairs per match")(
+      "jist-rank-before-exclusion",
+      po::bool_switch(&rank_before_exclusion),
+      "Candidate CSV only: apply same-run time separation when scoring, after ranking, as in the paper PR sweep")(
       "pr-enable-verification",
       po::bool_switch(&pr_verification_enabled),
       "Apply XFeat/LightGlue/RANSAC once to the PR sweep's lowest-threshold detection sets")(
@@ -1820,8 +1880,11 @@ int main(int argc, char** argv) {
     if (adaptseq_neighbor_window == 0) {
       throw std::invalid_argument("--adaptseq-kk must be positive");
     }
-    if (pr_best_match_per_robot && pr_curve_csv.empty()) {
-      throw std::invalid_argument("--pr-best-match-per-robot needs --pr-curve-csv");
+    if (pr_best_match_per_robot && pr_curve_csv.empty() && jist_refinement_candidates_csv.empty()) {
+      throw std::invalid_argument("--pr-best-match-per-robot needs --pr-curve-csv or --jist-refinement-candidates-csv");
+    }
+    if (rank_before_exclusion && jist_refinement_candidates_csv.empty()) {
+      throw std::invalid_argument("--jist-rank-before-exclusion needs --jist-refinement-candidates-csv");
     }
     if (pr_causal && !pr_best_match_per_robot) {
       throw std::invalid_argument("--pr-causal needs --pr-best-match-per-robot");
@@ -2216,7 +2279,9 @@ int main(int argc, char** argv) {
                                        jist_threshold,
                                        positive_distance,
                                        positive_yaw_difference,
-                                       min_time_separation);
+                                       min_time_separation,
+                                       candidate_rule,
+                                       rank_before_exclusion);
       std::cout << "  Wrote JIST refinement candidates: " << jist_refinement_candidates_csv << '\n';
       return 0;
     }
@@ -2320,7 +2385,9 @@ int main(int argc, char** argv) {
                                      jist_threshold,
                                      positive_distance,
                                      positive_yaw_difference,
-                                     min_time_separation);
+                                     min_time_separation,
+                                     candidate_rule,
+                                     rank_before_exclusion);
     if (!jist_refinement_candidates_csv.empty()) {
       std::cout << "  Wrote JIST refinement candidates: " << jist_refinement_candidates_csv << '\n';
     }

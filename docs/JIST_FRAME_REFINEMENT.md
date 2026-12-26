@@ -1,5 +1,9 @@
 # JIST Frame Refinement and VPR Evaluation
 
+For the current inter-robot figures and the ±5 s scoring rule, see
+[pose-pair recall](PAIR_RECALL.md). The experiments below document
+the earlier protocols and the replay inputs used for rescoring.
+
 This note describes the frame-selection refinements used by
 `jist_mixvpr_recall_example` (`frame-argmax` and `adaptseq-v2`), how they
 differ from the other benchmark variants, and how they are scored. Both
@@ -383,11 +387,11 @@ python3 python/plot_pr_grid.py --dataset Campus=output/comm_campus_t1_case --dat
   --n-seq 5 10 15 20 30 --recall-min 0 --output output/pr_curves_1s/pr_curves_1s
 ```
 
-`plot_pr_grid.py` draws the paper's Fig. 3 (precision-recall, intra- and
-inter-robot) in the rebuttal's style: operating thresholds as dots (CaseVPR,
-CaseNet + AdaptSeq-V2, at 0.67), guide lines at 90 % recall and 50 %
-precision, and the same `--recall-min auto` crop per dataset row (the 1 s
-version keeps 0-100 %). The `*_t5_case` and `*_t1_case` sweeps repeat the
+`plot_pr_grid.py` draws the standalone precision–recall plots for intra- and
+inter-robot loops. Dots mark the operating thresholds, including 0.67 for
+CaseVPR (CaseNet + AdaptSeq-V2). Guides mark 90% recall and 50% precision.
+The 5 s plots use `--recall-min auto` per dataset row and the 1 s plots
+keep the full 0–100% range. The `*_t5_case` and `*_t1_case` sweeps repeat the
 `comm_*_t5` and `comm_*` sweeps above with `--casevpr-backbone-engine
 onnx_model/trt/casevpr_322_backbone_fp16.engine --casevpr-encoder-engine
 onnx_model/trt/casevpr_322_encoder_fp32.engine` and `--recall-tolerance 5` or
@@ -395,7 +399,7 @@ onnx_model/trt/casevpr_322_encoder_fp32.engine` and `--recall-tolerance 5` or
 from them. MixVPR's curves end at its operating point because 0.4 is the lowest
 MixVPR threshold of these sweeps.
 
-The paper's Fig. 3 keeps every pair above the threshold instead (no
+The top row of the paper's Fig. 3 keeps every pair above the threshold (no
 `--pr-best-match-per-robot`). `output/pr_all_{campus,graco}_t{1,5}` repeat the
 `*_case` sweeps with that rule (and `n_seq = 0` without the CaseVPR engines);
 the 1 s run reproduces `campus_pr` and `jist_mixvpr_pr` at every shared
@@ -692,13 +696,82 @@ pixi run -e casevpr python python/eval_lcd_pnp_verification.py score --sweep $S 
   --output-dir output/lcd_pnp_verification_all_keyframes
 ```
 
-The rebuttal leaves out 5 and 13 keyframes, and draws its figures from
-`output/lcd_pnp_verification_rebuttal`: the same `score` command with
-`--n-seq 0 10 15 20 30`, without `--plot-2d` (R2.M5: `recall_vs_communication_pnp_page`,
-whose four panels sit in one row), and `plot_yaw_threshold.py` at `--n-seq 15`
-(R1.Q4: `yaw_threshold_a`, which pools every replayed pair and does not
-depend on the length, `yaw_threshold_b` and `rotation_inlier_threshold`; command
-below, with `--n-seq 15 --output-dir output/lcd_pnp_verification_rebuttal`).
+#### Campus plots for paper Fig. 3 and rebuttal Fig. 5
+
+Run the same `score` command above with `--n-seq 0 10 15 20 30`,
+`--output-dir output/lcd_pnp_verification_rebuttal` and without `--plot-2d`.
+The bottom row of Fig. 3 and the communication curves in the rebuttal
+use its traffic estimates and retrieval thresholds.
+Rescore unverified and inlier recall with a ±1 s window at each endpoint.
+The communication replay uses all VIO keyframes and causal inter-robot
+candidate selection. The precision–recall plots use the same time window
+and a different set of retrieval candidates.
+
+```bash
+pixi run -e casevpr python python/score_communication_inliers.py \
+  --code-logs "$HOME/workspaces/kimera_noetic_ws/src/code-logs" \
+  --recall-tolerance 1 --rotation-threshold 10
+pixi run -e casevpr python python/plot_ieee_vpr.py --paper-only
+pixi run -e casevpr python python/plot_ieee_vpr.py --communication-only --recall-tolerance 1
+```
+
+The paper uses `output/ieee_vpr/campus_vpr_1s.pdf` at one IEEE column width.
+Its top row reads `output/pr_all_campus_t1` and its bottom row reads the
+inlier sweep below. Columns correspond to 10, 20 and 30 keyframes.
+The rebuttal retains separate figures with 15-keyframe panels and the
+GrAco Ground precision–recall row.
+
+`score_communication_inliers.py` reads the Campus sweep and `pairs_salad.csv`
+and `verified_salad.csv` above. It reuses the body rotation fit from the R1.Q4
+rotation sweep (4,580 nearby verified detections at the operating points for
+15-keyframe Ours, MixVPR and CaseVPR plus every-keyframe MixVPR, ignoring lever
+arms). It holds that fit fixed across all methods, lengths and thresholds.
+The SLAM evaluator's `evaluate_loops_recall.tag_inliers` tests each PnP transform
+against ground truth at the detected timestamps. Translation error must be at
+most max(2 m, 10% of ground-truth separation) and full rotation error at most
+10 degrees. The plots read the error limit from `rotation_threshold_deg`.
+The CSV columns ending in `_30deg` and `_40deg` give the corresponding
+comparisons at the same time tolerance.
+Each ground-truth query counts once if an inlier matches both timestamps
+within the chosen tolerance (1 s for these figures). The 5 m and 30-degree
+heading limits define the 1,406 ground-truth queries.
+The separate verification rate in R2.M5 divides
+`inliers_within_gt_limits` by `true_candidates` among retrieved pairs satisfying
+those limits.
+
+`inlier_curves_1s.csv` and `inlier_operating_points_1s.csv` are saved alongside
+the original scores. The solid communication curves use `pnp_inlier_recall`.
+The rebuttal uses `output/ieee_vpr/recall_vs_communication_1s.pdf`.
+Operating-point inlier recall (%) at ±1 s and 10 degrees is shown below.
+Every-keyframe MixVPR reaches 63.5% at 511.5 MB.
+
+| Keyframes | MixVPR | JIST | Ours | SALAD | CaseVPR |
+|---|---:|---:|---:|---:|---:|
+| 10 | 33.6 | 33.4 | 38.1 | 33.3 | 37.6 |
+| 15 | 21.2 | 20.6 | 29.1 | 20.0 | 23.9 |
+| 20 | 15.2 | 14.8 | 22.8 | 14.0 | 17.6 |
+| 30 | 8.0 | 7.4 | 17.3 | 7.3 | 12.2 |
+
+For the earlier comparison below, run the scorer and `--communication-only`
+plot with `--recall-tolerance 5` and use `--rotation-threshold 30` in the scorer.
+The ±5 s outputs are saved without
+the `_1s` suffix. The separate R1.Q4 rotation sweep uses the same ±5 s window.
+Every-keyframe MixVPR reaches 82.6% at 511.5 MB with this 30-degree limit.
+
+| Keyframes | MixVPR | JIST | Ours | SALAD | CaseVPR |
+|---|---:|---:|---:|---:|---:|
+| 10 | 65.6 | 64.7 | 72.6 | 66.2 | 69.6 |
+| 15 | 57.5 | 54.3 | 70.5 | 54.8 | 64.2 |
+| 20 | 49.7 | 46.9 | 63.1 | 46.9 | 56.5 |
+| 30 | 33.4 | 31.2 | 58.0 | 31.0 | 48.2 |
+
+The R1.Q4 plots use the `plot_yaw_threshold.py` command below with
+`--n-seq 15 --output-dir output/lcd_pnp_verification_rebuttal`.
+
+#### Original replay results based on keyframe distance and heading
+
+In the table and discussion below, PnP recall uses the distance and heading
+of verified pairs without testing the estimated transform.
 
 At the SLAM thresholds (JIST/Ours 0.8, MixVPR 0.4; SALAD 0.531, CaseVPR 0.67), +/-5 s,
 inter-robot, communication as SB-SLAM counts it:

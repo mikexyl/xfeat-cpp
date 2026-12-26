@@ -310,24 +310,31 @@ def command_score(args) -> None:
     plot(args, curve_rows, operating_rows, tau)
 
 
-def align_pose_errors(rows: list[dict]) -> None:
-    """Loop-transform errors against ground truth, in the SLAM's body frame.
+def fit_body_rotation(rows: list[dict]) -> np.ndarray:
+    """Fit the rotation from ground truth to the SLAM's body frame.
 
     SB-SLAM's loop transforms are between its VIO body frames (the IMU/camera frame: x right, y down,
     z forward), the ground truth between base frames (x forward, z up). The rotation between the two
     is fitted once (Kabsch) on the translations of the PnP loops whose ground-truth distance is at
     most 5 m, and the ground truth is expressed in the body frame with it (lever arms are ignored)."""
-    if not rows:
-        return
     near = [r for r in rows if np.linalg.norm(r["_gt"][:3, 3]) <= POSITIVE_DISTANCE]
+    if not near:
+        raise ValueError("No nearby verified loops for body-frame alignment")
     G = np.array([r["_gt"][:3, 3] for r in near])
     E = np.array([r["_est"][:3, 3] for r in near])
     U, _, Vt = np.linalg.svd(G.T @ E)
     D = np.diag([1.0, 1.0, np.sign(np.linalg.det(Vt.T @ U.T))])
     R = Vt.T @ D @ U.T  # est ~= R @ gt
     print("Body-from-ground-truth rotation fitted on", len(near), "loops:", np.round(R, 3).tolist())
+    return R
+
+
+def align_pose_errors(rows: list[dict]) -> None:
+    """Loop-transform errors against ground truth, in the SLAM's body frame."""
+    if not rows:
+        return
     B = np.eye(4)
-    B[:3, :3] = R
+    B[:3, :3] = fit_body_rotation(rows)
     for r in rows:
         gt = B @ r.pop("_gt") @ B.T
         error = np.linalg.inv(gt) @ r.pop("_est")
